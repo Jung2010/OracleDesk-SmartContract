@@ -9,6 +9,9 @@
       "u32"
     ],
     "market-core::accept_admin": [],
+    "market-core::accept_market_resolver": [
+      "u64"
+    ],
     "market-core::accept_resolver": [],
     "market-core::accept_treasury": [],
     "market-core::add_collateral": [
@@ -51,6 +54,9 @@
       "u64"
     ],
     "market-core::cancel_admin_transfer": [],
+    "market-core::cancel_market_resolver": [
+      "u64"
+    ],
     "market-core::claim_lp_fees": [
       "u64"
     ],
@@ -135,6 +141,7 @@
         }
       }
     ],
+    "market-core::init_resolver_snapshot_from": [],
     "market-core::locked": [
       "address"
     ],
@@ -142,6 +149,9 @@
       "u64"
     ],
     "market-core::market_count": [],
+    "market-core::market_resolver": [
+      "u64"
+    ],
     "market-core::max_batch": [],
     "market-core::observe": [
       "u64",
@@ -152,6 +162,10 @@
       "u64"
     ],
     "market-core::propose_admin": [
+      "address"
+    ],
+    "market-core::propose_market_resolver": [
+      "u64",
       "address"
     ],
     "market-core::propose_resolver": [
@@ -249,6 +263,9 @@
       "u32"
     ],
     "market-core::settle_state": [
+      "u64"
+    ],
+    "market-core::snapshot_legacy_resolver": [
       "u64"
     ],
     "market-core::sweep_fees": [

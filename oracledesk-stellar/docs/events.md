@@ -282,3 +282,13 @@ cargo test --workspace -- --ignored event_costs
 - **Issue #141**: Treasury ledger segregation (may add ledger transfer events)
 - **Issue #140 & #139**: Incident response toolkit (may reference events for triggering)
 - **Wave Issues / 06**: Postgres event indexer (this doc feeds that work)
+
+---
+
+## Market resolver events (Issue #251, #594)
+
+| Event | Topics | Fields | Emitted by |
+|-------|--------|--------|------------|
+| `MarketResolverProposed` | `market_id` | `old`, `new`, `eta` | `propose_market_resolver` |
+| `MarketResolverChanged` | `market_id` | `old`, `new` | `accept_market_resolver` |
+| `MarketResolverPinned` | `market_id` | `resolver` | `snapshot_legacy_resolver` |

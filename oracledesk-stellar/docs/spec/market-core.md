@@ -524,6 +524,36 @@ Returns the collateral and fees for a hypothetical sell without executing it.
 
 ---
 
+## Per-market resolver (Issue #251, #594)
+
+Every market has its own resolver pinned in `DataKey::MarketResolver(id)` at
+creation (`create_market`, `create_market_with_collateral`). Changing a pin goes
+through `propose_market_resolver` (admin, `MARKET_RESOLVER_DELAY_SECS`) and
+`accept_market_resolver`, which needs the new resolver's signature and, before
+`close_time + RESOLVER_STALL_SECS`, the incumbent resolver's consent.
+`cancel_market_resolver` (admin) clears a pending proposal.
+
+`market_resolver(market_id)` returns the pin, falling back to the global
+`DataKey::Resolver` for markets created before #251.
+
+### Legacy snapshot
+
+`ResolverSnapshotFrom` marks the first market id created with a pin. Fresh
+deployments set it to `0` in the constructor. `snapshot_legacy_resolver(id)`
+pins an unpinned legacy market to the current global resolver once:
+
+- refuses non-open markets (`MarketNotOpen`);
+- refuses markets at or above the cutoff (`NotLegacyMarket`);
+- refuses a market that already has a pin (`ResolverAlreadyPinned`);
+- refuses while a per-market proposal is pending (`MarketResolverPending`);
+- emits `MarketResolverPinned { market_id, resolver }`.
+
+On instances upgraded from code predating `ResolverSnapshotFrom`, the admin
+calls `init_resolver_snapshot_from()` once; it sets the cutoff to `NextId` and
+fails with `ResolverSnapshotFromAlreadySet` afterwards. Runbook: pin every open
+legacy market before accepting a new global resolver, because unpinned legacy
+markets still follow the global fallback in `market_resolver_of`.
+
 ## Error Codes (Market-core)
 
 | Code | Name | Trigger |
@@ -543,6 +573,10 @@ Returns the collateral and fees for a hypothetical sell without executing it.
 | 13 | `NoFeesToSweep` | `fees_accrued == 0` on sweep. |
 | 14 | (unused) | Reserved. |
 | 15 | `MarketTooLarge` | `sets_minted' > MAX_SETS`. |
+| 41 | `ResolverAlreadyPinned` | `snapshot_legacy_resolver` on a market that already has a pin. |
+| 42 | `NotLegacyMarket` | `snapshot_legacy_resolver` on a market created with a pin (`id >= ResolverSnapshotFrom`). |
+| 43 | `MarketResolverPending` | `snapshot_legacy_resolver` while a per-market resolver proposal is pending. |
+| 44 | `ResolverSnapshotFromAlreadySet` | `init_resolver_snapshot_from` called twice. |
 
 ---
 

@@ -402,6 +402,38 @@
         ]
       }
     },
+    "cancel_resolver_proposal": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "cancel_resolver_proposal",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_treasury_proposal": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "cancel_treasury_proposal",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
     "claim_lp_fees": {
       "kind": "function_v0",
       "spec": {
@@ -835,6 +867,22 @@
             "result": {
               "error_type": "error",
               "ok_type": "u32"
+            }
+          }
+        ]
+      }
+    },
+    "init_resolver_snapshot_from": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#594: one-shot initialiser for instances upgraded from code that predates `ResolverSnapshotFrom`. Sets the cutoff to the next market id.",
+        "inputs": [],
+        "name": "init_resolver_snapshot_from",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "u64"
             }
           }
         ]
@@ -1598,7 +1646,7 @@
     "snapshot_legacy_resolver": {
       "kind": "function_v0",
       "spec": {
-        "doc": "",
+        "doc": "#594: pins an unpinned legacy market to the current global resolver, once and only once. A market created with a pinned resolver (`id >= ResolverSnapshotFrom`) or one that already has a pin is refused.",
         "inputs": [
           {
             "doc": "",
@@ -4043,6 +4091,11 @@
             "value": 36
           },
           {
+            "doc": "#594: a per-market resolver proposal is pending against the current pin.",
+            "name": "MarketResolverPending",
+            "value": 43
+          },
+          {
             "doc": "",
             "name": "MarketTooLarge",
             "value": 15
@@ -4076,6 +4129,11 @@
             "doc": "",
             "name": "NotInitialized",
             "value": 1
+          },
+          {
+            "doc": "#594: the market was created with a pinned resolver (`id >= ResolverSnapshotFrom`).",
+            "name": "NotLegacyMarket",
+            "value": 42
           },
           {
             "doc": "Legacy market created before `SettleState` existed: outstanding shares cannot be reconstructed on-chain, so it has no deadline and cannot be finalized (still fully redeemable).",
@@ -4133,9 +4191,19 @@
             "value": 28
           },
           {
+            "doc": "#594: the market already has a pinned resolver; the legacy snapshot is write-once.",
+            "name": "ResolverAlreadyPinned",
+            "value": 41
+          },
+          {
             "doc": "",
             "name": "ResolverMismatch",
             "value": 34
+          },
+          {
+            "doc": "#594: `ResolverSnapshotFrom` was already initialised.",
+            "name": "ResolverSnapshotFromAlreadySet",
+            "value": 44
           },
           {
             "doc": "",
@@ -4574,6 +4642,32 @@
         ],
         "prefix_topics": [
           "market_resolver_changed"
+        ]
+      }
+    },
+    "MarketResolverPinned": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#594: a legacy market was pinned to the resolver that was global at snapshot time.",
+        "lib": "",
+        "name": "MarketResolverPinned",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "resolver",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "market_resolver_pinned"
         ]
       }
     },

@@ -693,6 +693,14 @@ pub enum Error {
     CollateralNotAllowed = 39,
     /// The market was closed out and its remaining value swept.
     MarketClosedOut = 40,
+    /// #594: the market already has a pinned resolver; the legacy snapshot is write-once.
+    ResolverAlreadyPinned = 41,
+    /// #594: the market was created with a pinned resolver (`id >= ResolverSnapshotFrom`).
+    NotLegacyMarket = 42,
+    /// #594: a per-market resolver proposal is pending against the current pin.
+    MarketResolverPending = 43,
+    /// #594: `ResolverSnapshotFrom` was already initialised.
+    ResolverSnapshotFromAlreadySet = 44,
 }
 
 impl From<MathError> for Error {
@@ -874,6 +882,13 @@ pub struct MarketResolverChanged {
     pub old: Address,
     pub new: Address,
 }
+/// #594: a legacy market was pinned to the resolver that was global at snapshot time.
+#[contractevent]
+pub struct MarketResolverPinned {
+    #[topic]
+    pub market_id: u64,
+    pub resolver: Address,
+}
 #[contractevent]
 pub struct TreasuryProposed {
     pub treasury: Address,
@@ -976,8 +991,10 @@ impl MarketCore {
     ) {
         #[cfg(feature = "local-short-windows")]
         {
-            let standalone =
-                env.crypto().sha256(&Bytes::from_slice(&env, b"Standalone Network ; February 2017"));
+            let standalone = env.crypto().sha256(&Bytes::from_slice(
+                &env,
+                b"Standalone Network ; February 2017",
+            ));
             if env.ledger().network_id() != standalone.to_bytes() {
                 panic_with_error!(&env, Error::InvalidCollateralParams);
             }
@@ -1124,10 +1141,28 @@ impl MarketCore {
         Self::market_resolver_of(&env, market_id)
     }
 
+    /// #594: pins an unpinned legacy market to the current global resolver,
+    /// once and only once. A market created with a pinned resolver
+    /// (`id >= ResolverSnapshotFrom`) or one that already has a pin is refused.
     pub fn snapshot_legacy_resolver(env: Env, market_id: u64) -> Result<Address, Error> {
         let market = Self::load_market(&env, market_id)?;
         if market.status != MarketStatus::Open {
             return Err(Error::MarketNotOpen);
+        }
+        let from: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ResolverSnapshotFrom)
+            .ok_or(Error::NotInitialized)?;
+        if market_id >= from {
+            return Err(Error::NotLegacyMarket);
+        }
+        let p = env.storage().persistent();
+        if p.has(&DataKey::MarketResolver(market_id)) {
+            return Err(Error::ResolverAlreadyPinned);
+        }
+        if p.has(&DataKey::PendingMarketResolver(market_id)) {
+            return Err(Error::MarketResolverPending);
         }
         let resolver: Address = env
             .storage()
@@ -1135,7 +1170,30 @@ impl MarketCore {
             .get(&DataKey::Resolver)
             .ok_or(Error::NotInitialized)?;
         Self::save_market_resolver(&env, market_id, &resolver);
+        MarketResolverPinned {
+            market_id,
+            resolver: resolver.clone(),
+        }
+        .publish(&env);
         Ok(resolver)
+    }
+
+    /// #594: one-shot initialiser for instances upgraded from code that
+    /// predates `ResolverSnapshotFrom`. Sets the cutoff to the next market id.
+    pub fn init_resolver_snapshot_from(env: Env) -> Result<u64, Error> {
+        Self::require_admin(&env)?;
+        if env.storage().instance().has(&DataKey::ResolverSnapshotFrom) {
+            return Err(Error::ResolverSnapshotFromAlreadySet);
+        }
+        let next: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextId)
+            .ok_or(Error::NotInitialized)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::ResolverSnapshotFrom, &next);
+        Ok(next)
     }
 
     pub fn propose_market_resolver(
@@ -2254,15 +2312,17 @@ impl MarketCore {
             // `transfer_lp` already rejects handing the role to the
             // contract itself, so `PayLp` with `creator == this` should be
             // unreachable; still fall back rather than risk burning funds.
-            let want_creator =
-                matches!(lp_expiry, LpExpiryPolicy::PayLp) && creator != this;
+            let want_creator = matches!(lp_expiry, LpExpiryPolicy::PayLp) && creator != this;
             if want_creator {
                 lp_recipient = creator;
                 // A SAC transfer to a contract address always succeeds; a
                 // classic-asset SAC transfer to a `G...` account without a
                 // trustline is the one case that can fail. Fall back to the
                 // residual recipient rather than bricking finalization.
-                if token.try_transfer(&this, &lp_recipient, &lp_amount).is_err() {
+                if token
+                    .try_transfer(&this, &lp_recipient, &lp_amount)
+                    .is_err()
+                {
                     lp_recipient = residual_recipient.clone();
                     token.transfer(&this, &lp_recipient, &lp_amount);
                 }
@@ -2723,7 +2783,13 @@ impl MarketCore {
         let m = Self::load_market(&env, market_id)?;
         let st = Self::load_oracle(&env, market_id, m.close_time)?;
         let now = env.ledger().timestamp();
-        Self::observe_at(&env, market_id, &st, m.close_time, now.saturating_sub(seconds_ago))
+        Self::observe_at(
+            &env,
+            market_id,
+            &st,
+            m.close_time,
+            now.saturating_sub(seconds_ago),
+        )
     }
 
     /// Time-weighted average YES price in bps over the trailing
@@ -5162,11 +5228,18 @@ mod test {
             &(10 * 10_000_000_i128),
             &0_i128,
         );
-        assert_eq!(client.get_market_view(&market_id).lifecycle, Lifecycle::Open);
+        assert_eq!(
+            client.get_market_view(&market_id).lifecycle,
+            Lifecycle::Open
+        );
 
-        env.ledger().set_timestamp(env.ledger().timestamp() + 60_001);
+        env.ledger()
+            .set_timestamp(env.ledger().timestamp() + 60_001);
         client.resolve(&market_id, &Outcome::Yes);
-        assert_eq!(client.get_market_view(&market_id).lifecycle, Lifecycle::Final);
+        assert_eq!(
+            client.get_market_view(&market_id).lifecycle,
+            Lifecycle::Final
+        );
         let deadline = client.redeem_deadline(&market_id).unwrap();
         env.ledger().set_timestamp(deadline);
         client.finalize_market(&market_id);
@@ -5174,7 +5247,10 @@ mod test {
         assert!(client.is_closed(&market_id));
         let view = client.get_market_view(&market_id);
         assert_eq!(view.lifecycle, Lifecycle::Closed);
-        assert_eq!(client.get_position(&market_id, &trader), Position { yes: 0, no: 0 });
+        assert_eq!(
+            client.get_position(&market_id, &trader),
+            Position { yes: 0, no: 0 }
+        );
     }
 
     #[test]
@@ -5189,7 +5265,8 @@ mod test {
             &(10 * 10_000_000_i128),
             &0_i128,
         );
-        env.ledger().set_timestamp(env.ledger().timestamp() + 60_001);
+        env.ledger()
+            .set_timestamp(env.ledger().timestamp() + 60_001);
         client.resolve(&market_id, &Outcome::Yes);
         let deadline = client.redeem_deadline(&market_id).unwrap();
         env.ledger().set_timestamp(deadline);
@@ -5218,7 +5295,8 @@ mod test {
             &(10 * 10_000_000_i128),
             &0_i128,
         );
-        env.ledger().set_timestamp(env.ledger().timestamp() + 60_001);
+        env.ledger()
+            .set_timestamp(env.ledger().timestamp() + 60_001);
         client.resolve(&market_id, &Outcome::Yes);
         let deadline = client.redeem_deadline(&market_id).unwrap();
         env.ledger().set_timestamp(deadline);
@@ -5575,8 +5653,8 @@ mod test {
         let resolved_at = env.ledger().timestamp();
         let deadline = client.redeem_deadline(&market_id).unwrap();
         assert_eq!(deadline, resolved_at + DEFAULT_REDEEM_HORIZON_SECS);
-        let expected_target = ((deadline - resolved_at + ttl::DEADLINE_MARGIN_SECS)
-            / ttl::LEDGER_SECS) as u32;
+        let expected_target =
+            ((deadline - resolved_at + ttl::DEADLINE_MARGIN_SECS) / ttl::LEDGER_SECS) as u32;
 
         // `resolve` already re-bumps the `Market`/`Settle` entries toward
         // the deadline, with no separate touch needed.
@@ -5903,8 +5981,20 @@ mod test {
 
         let market_id = create_market_with(&env, &client, &creator, 6800, 60_000);
         // Odd collateral amounts so the per-holder Void floors bite.
-        client.buy(&trader, &market_id, &Outcome::Yes, &333_333_333_i128, &0_i128);
-        client.buy(&trader2, &market_id, &Outcome::No, &77_777_777_i128, &0_i128);
+        client.buy(
+            &trader,
+            &market_id,
+            &Outcome::Yes,
+            &333_333_333_i128,
+            &0_i128,
+        );
+        client.buy(
+            &trader2,
+            &market_id,
+            &Outcome::No,
+            &77_777_777_i128,
+            &0_i128,
+        );
         client.buy(&trader, &market_id, &Outcome::No, &12_345_678_i128, &0_i128);
         let lp_fees = lp_fees_stored(&env, &client, market_id);
         assert!(lp_fees > 0, "fees must accrue to the LP");
@@ -5998,7 +6088,10 @@ mod test {
             &0_i128,
         );
         let lp_fees = lp_fees_stored(&env, &client, market_id);
-        assert!(lp_fees > 0, "protocol_share_bps = 0: all fee goes to the LP");
+        assert!(
+            lp_fees > 0,
+            "protocol_share_bps = 0: all fee goes to the LP"
+        );
         client.transfer_lp(&market_id, &new_creator);
 
         env.ledger()
@@ -6753,10 +6846,7 @@ mod test {
         assert_eq!(oracle_state(&env, &client, market_id).cardinality_next, 16);
         let next = client.grow_oracle(&payer, &market_id, &48);
         assert_eq!(next, 48);
-        assert_eq!(
-            oracle_state(&env, &client, market_id).cardinality_next,
-            48
-        );
+        assert_eq!(oracle_state(&env, &client, market_id).cardinality_next, 48);
         // Placeholder slots are pre-initialised but not yet active.
         assert_eq!(obs_at(&env, &client, market_id, 16).unwrap().ts, 0);
         assert_eq!(obs_at(&env, &client, market_id, 47).unwrap().ts, 0);
@@ -7406,6 +7496,136 @@ mod test {
             .try_propose_treasury(&peer)
             .is_err());
     }
+
+    // ---- #594: per-market resolver pinning -------------------------------
+
+    fn set_resolver_state(
+        env: &Env,
+        client: &MarketCoreClient,
+        market_id: u64,
+        pin: Option<Address>,
+        from: Option<u64>,
+    ) {
+        let contract = client.address.clone();
+        env.as_contract(&contract, || {
+            match pin {
+                Some(r) => env
+                    .storage()
+                    .persistent()
+                    .set(&DataKey::MarketResolver(market_id), &r),
+                None => env
+                    .storage()
+                    .persistent()
+                    .remove(&DataKey::MarketResolver(market_id)),
+            }
+            match from {
+                Some(f) => env
+                    .storage()
+                    .instance()
+                    .set(&DataKey::ResolverSnapshotFrom, &f),
+                None => env
+                    .storage()
+                    .instance()
+                    .remove(&DataKey::ResolverSnapshotFrom),
+            }
+        });
+    }
+
+    #[test]
+    fn snapshot_legacy_resolver_rejects_current_code_markets() {
+        let (env, client, creator, _, resolver, _) = setup_market();
+        let id = new_market(&env, &client, &creator, 5000);
+        assert_eq!(client.market_resolver(&id), resolver);
+        assert_eq!(
+            client.try_snapshot_legacy_resolver(&id),
+            Err(Ok(Error::NotLegacyMarket))
+        );
+    }
+
+    #[test]
+    fn snapshot_legacy_resolver_pins_once() {
+        let (env, client, creator, _, resolver, _) = setup_market();
+        let id = new_market(&env, &client, &creator, 5000);
+        set_resolver_state(&env, &client, id, None, Some(id + 1));
+        assert_eq!(client.snapshot_legacy_resolver(&id), resolver);
+        assert_eq!(
+            client.try_snapshot_legacy_resolver(&id),
+            Err(Ok(Error::ResolverAlreadyPinned))
+        );
+    }
+
+    #[test]
+    fn snapshot_legacy_resolver_does_not_follow_a_rotated_global_resolver() {
+        let (env, client, creator, _, _resolver, _) = setup_market();
+        let id = new_market(&env, &client, &creator, 5000);
+        set_resolver_state(&env, &client, id, None, Some(id + 1));
+        let second = register_wiring_peer(&env, &client);
+        client.propose_resolver(&second);
+        client.accept_resolver();
+        // an unpinned legacy market follows the global fallback
+        assert_eq!(client.market_resolver(&id), second);
+        // the snapshot pins the current global once
+        assert_eq!(client.snapshot_legacy_resolver(&id), second);
+        // a later rotation cannot re-point the pinned market
+        let third = register_wiring_peer(&env, &client);
+        client.propose_resolver(&third);
+        client.accept_resolver();
+        assert_eq!(client.market_resolver(&id), second);
+        assert_eq!(
+            client.try_snapshot_legacy_resolver(&id),
+            Err(Ok(Error::ResolverAlreadyPinned))
+        );
+    }
+
+    #[test]
+    fn snapshot_legacy_resolver_refuses_while_a_proposal_is_pending() {
+        let (env, client, creator, _, _, _) = setup_market();
+        let id = new_market(&env, &client, &creator, 5000);
+        set_resolver_state(&env, &client, id, None, Some(id + 1));
+        let new_resolver = register_wiring_peer(&env, &client);
+        client.propose_market_resolver(&id, &new_resolver);
+        assert_eq!(
+            client.try_snapshot_legacy_resolver(&id),
+            Err(Ok(Error::MarketResolverPending))
+        );
+    }
+
+    #[test]
+    fn snapshot_legacy_resolver_rejects_a_non_open_market() {
+        let (env, client, creator, _, _, _) = setup_market();
+        let id = new_market(&env, &client, &creator, 5000);
+        set_resolver_state(&env, &client, id, None, Some(id + 1));
+        env.as_contract(&client.address, || {
+            let mut m: Market = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Market(id))
+                .unwrap();
+            m.status = MarketStatus::Void;
+            env.storage().persistent().set(&DataKey::Market(id), &m);
+        });
+        assert_eq!(
+            client.try_snapshot_legacy_resolver(&id),
+            Err(Ok(Error::MarketNotOpen))
+        );
+    }
+
+    #[test]
+    fn init_resolver_snapshot_from_is_one_shot() {
+        let (env, client, creator, _, _, _) = setup_market();
+        let id = new_market(&env, &client, &creator, 5000);
+        // upgraded layout: the cutoff key is missing
+        set_resolver_state(&env, &client, id, None, None);
+        assert_eq!(
+            client.try_snapshot_legacy_resolver(&id),
+            Err(Ok(Error::NotInitialized))
+        );
+        assert_eq!(client.init_resolver_snapshot_from(), 1u64);
+        assert_eq!(
+            client.try_init_resolver_snapshot_from(),
+            Err(Ok(Error::ResolverSnapshotFromAlreadySet))
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7735,7 +7955,8 @@ mod multisig_account {
 
         fn create_default(
             f: &AdvFixture,
-        ) -> Result<Result<u64, soroban_sdk::Error>, Result<Error, soroban_sdk::InvokeError>> {
+        ) -> Result<Result<u64, soroban_sdk::Error>, Result<Error, soroban_sdk::InvokeError>>
+        {
             f.client.try_create_market(
                 &f.creator,
                 &BytesN::from_array(&f.env, &[1u8; 32]),

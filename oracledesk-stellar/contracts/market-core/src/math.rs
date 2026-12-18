@@ -652,8 +652,8 @@ pub fn finalize_sweep(
 #[cfg(test)]
 mod tests {
     extern crate std;
-    use std::string::ToString;
     use super::*;
+    use std::string::ToString;
 
     #[test]
     fn breaker_allows_strict_boundaries() {
@@ -712,7 +712,13 @@ mod tests {
         // 1000/1000 pool, sell 212 shares, no fee. Expectations come from
         // the committed vector, not hand-typed literals.
         let q = vectors::expect_ok("calc_sell_shares", &["1000", "1000", "212", "0"]);
-        assert_eq!(calc_sell_shares(1000, 1000, 212, 0).unwrap().gross.to_string(), q["gross"]);
+        assert_eq!(
+            calc_sell_shares(1000, 1000, 212, 0)
+                .unwrap()
+                .gross
+                .to_string(),
+            q["gross"]
+        );
     }
 
     // Linear congruential generator for reproducible property tests.
@@ -1330,7 +1336,12 @@ mod vectors {
             .lines()
             .enumerate()
             .filter(|(_, line)| !line.trim().is_empty())
-            .map(|(i, line)| (i + 1, serde_json::from_str(line).expect("valid vector JSON")))
+            .map(|(i, line)| {
+                (
+                    i + 1,
+                    serde_json::from_str(line).expect("valid vector JSON"),
+                )
+            })
             .collect()
     }
 
