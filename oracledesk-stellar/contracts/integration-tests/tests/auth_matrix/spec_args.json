@@ -752,6 +752,13 @@
       },
       "u64"
     ],
+    "resolver::bounty_pool": [
+      "u64"
+    ],
+    "resolver::bounty_share": [
+      "u64",
+      "address"
+    ],
     "resolver::cancel_admin_transfer": [],
     "resolver::cancel_count": [
       "u64"

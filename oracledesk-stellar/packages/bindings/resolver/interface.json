@@ -193,6 +193,53 @@
         ]
       }
     },
+    "bounty_pool": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#514: pure view of a market's bounty pool; `None` when never funded.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "bounty_pool",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "BountyPool"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "bounty_share": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#514: pure view of one funder's contribution to a market's pool.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "funder",
+            "type_": "address"
+          }
+        ],
+        "name": "bounty_share",
+        "outputs": [
+          "i128"
+        ]
+      }
+    },
     "cancel_admin_transfer": {
       "kind": "function_v0",
       "spec": {
@@ -794,7 +841,7 @@
     "fund_bounty": {
       "kind": "function_v0",
       "spec": {
-        "doc": "#149: escrows `amount` of the bounty token for `market_id`. Anyone may fund a market before its `close_time`. An escrow has a single funder (refunds go back to it), so a top-up must come from that same address.",
+        "doc": "#514: escrows `amount` of the bounty token for `market_id`. Anyone may fund a market before its `close_time`. Contributions are pooled per funder: a first contribution must be at least `MIN_BOUNTY_CONTRIBUTION` and at most `MAX_BOUNTY_FUNDERS` distinct addresses may fund a market.",
         "inputs": [
           {
             "doc": "",
@@ -1255,7 +1302,7 @@
     "reclaim_bounty": {
       "kind": "function_v0",
       "spec": {
-        "doc": "#149: returns an unpaid escrow to its funder once the market is final. This covers a market finalized through `resolve_price` or `finalize_signers` rather than their `_for` variants, which would otherwise leave the escrow stranded. Returns the amount refunded.",
+        "doc": "#514: returns a funder's own share of an unpaid pool once the market is final. A pool left `Open` on a terminal market flips to `Refundable` on the first reclaim. On a `Paid` pool this returns 0 and drops the caller's stale share entry. Returns the amount refunded.",
         "inputs": [
           {
             "doc": "",
@@ -2408,6 +2455,63 @@
         "doc": "What a signer attests to. Resolver-local so market-core's `Outcome` (and the vendored `market_core.wasm`) never gains an `Invalid` variant: an `Invalid` proposal finalizes through market-core's `void_market` instead of `resolve`. Never part of a `ResolutionSpec`, so commitment hashes are unaffected (ADR 0001).",
         "lib": "",
         "name": "AttestedOutcome"
+      }
+    },
+    "BountyPool": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "#514: aggregate of a market's pooled bounty. One contribution per funder lives under `DataKey::BountyShare(market_id, funder)`.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "funders",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "status",
+            "type_": {
+              "udt": {
+                "name": "BountyStatus"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "total",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "BountyPool"
+      }
+    },
+    "BountyStatus": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Open"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Paid"
+            }
+          },
+          {
+            "void_v0": {
+              "doc": "",
+              "name": "Refundable"
+            }
+          }
+        ],
+        "doc": "#514: lifecycle of a market's pooled resolution bounty. `Open` accepts contributions, `Paid` went to the finalizer, `Refundable` lets each funder pull back its own share.",
+        "lib": "",
+        "name": "BountyStatus"
       }
     },
     "Committee": {
@@ -3854,9 +3958,19 @@
             "value": 56
           },
           {
+            "doc": "#514: a new funder's first contribution is below `MIN_BOUNTY_CONTRIBUTION`.",
+            "name": "BountyBelowMinimum",
+            "value": 58
+          },
+          {
             "doc": "#149: a market's escrow has one funder; any other address can neither top it up nor reclaim it.",
             "name": "BountyFunderMismatch",
             "value": 47
+          },
+          {
+            "doc": "#514: the market's bounty pool already has `MAX_BOUNTY_FUNDERS` funders.",
+            "name": "BountyFundersFull",
+            "value": 57
           },
           {
             "doc": "#149: bounties are funded only before the market's `close_time`.",
@@ -4369,6 +4483,32 @@
         ],
         "prefix_topics": [
           "bounty_paid"
+        ]
+      }
+    },
+    "BountyRefundable": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#514: a voided market's pooled bounty became refundable; each funder pulls its own share with `reclaim_bounty`.",
+        "lib": "",
+        "name": "BountyRefundable",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "total",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "bounty_refundable"
         ]
       }
     },

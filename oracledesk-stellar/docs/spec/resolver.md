@@ -242,44 +242,44 @@ Admin: voids a market and refunds any unpaid bounty to the funder.
 
 ---
 
-## Bounty Entrypoints (New, Issue #149)
+## Bounty Entrypoints (Issue #149; pooled by #514)
 
 ### `fund_bounty`
 
-Funds a per-market resolution bounty.
+Funds a per-market resolution bounty. Contributions are pooled per funder: any number of addresses may fund the same market, up to `MAX_BOUNTY_FUNDERS`.
 
 **RS-FUND_BOUNTY-AUTH-1** `auth(funder)`.
 
 **RS-FUND_BOUNTY-PRE-1** `P[Market(market_id)]` exists, else the market-core error `MarketCoreMarketNotFound(1044)`.
 **RS-FUND_BOUNTY-PRE-2** `now < P[Market(market_id)].close_time` else `BountyFundingClosed(46)`.
 **RS-FUND_BOUNTY-PRE-3** `amount > 0` else `InvalidBounty(45)`.
-**RS-FUND_BOUNTY-PRE-4** No bounty exists, or existing bounty has the same funder (single funder constraint; design choice). Otherwise `BountyFunderMismatch(47)`.
+**RS-FUND_BOUNTY-PRE-4** A new funder's first contribution must be at least `MIN_BOUNTY_CONTRIBUTION` (10,000,000, 1 USDC at 7 decimals) else `BountyBelowMinimum(58)`, and a pool holds at most `MAX_BOUNTY_FUNDERS` (64) distinct funders else `BountyFundersFull(57)`. A top-up by a funder with an existing share has no minimum.
 **RS-FUND_BOUNTY-PRE-5** Market not yet final (`resolution_state` is not terminal) else `AlreadyFinalized(17)`. Bounty token configured else `BountyTokenNotSet(44)`.
 
-**RS-FUND_BOUNTY-POST-1** `P[Bounty(market_id)]` updated or created with new amount and funder.
+**RS-FUND_BOUNTY-POST-1** `P[BountyV2(market_id)]` updated or created and `P[BountyShare(market_id, funder)]` increased by `amount`. A legacy `P[Bounty(market_id)]` escrow is rewritten into this layout first.
 **RS-FUND_BOUNTY-POST-2** `token.transfer(funder, resolver, amount)` executed.
-**RS-FUND_BOUNTY-POST-3** Bounty entry TTL-bumped.
+**RS-FUND_BOUNTY-POST-3** Pool and share entries TTL-bumped.
 
 **RS-FUND_BOUNTY-EVT-1** `BountyFunded { market_id, funder, amount, total }`.
 
 **RS-FUND_BOUNTY-ERR-1** `MarketCoreMarketNotFound(1044)` if market does not exist.
 **RS-FUND_BOUNTY-ERR-2** `BountyFundingClosed(46)` if `now >= close_time`.
 **RS-FUND_BOUNTY-ERR-3** `InvalidBounty(45)` if `amount <= 0`.
-**RS-FUND_BOUNTY-ERR-4** `BountyFunderMismatch(47)` if the bounty already has a different funder.
+**RS-FUND_BOUNTY-ERR-4** `BountyBelowMinimum(58)` for a below-minimum first contribution, `BountyFundersFull(57)` when the pool already has `MAX_BOUNTY_FUNDERS` funders.
 
 ---
 
 ### `pay_bounty` (Internal; called by resolve_price_for and finalize_signers_for)
 
-Pays the bounty to the caller if one exists and hasn't been paid.
+Pays the whole pool to the caller if the pool is `Open` and unpaid. Shares are not touched.
 
 **RS-PAY_BOUNTY-AUTH-1** None (internal call; caller must already be auth'd by the resolution entrypoint).
 
-**RS-PAY_BOUNTY-PRE-1** `P[Bounty(market_id)]` exists and `amount > 0`.
-**RS-PAY_BOUNTY-PRE-2** `P[Bounty(market_id)].paid == false`.
+**RS-PAY_BOUNTY-PRE-1** `P[BountyV2(market_id)]` exists (or a legacy `P[Bounty(market_id)]`) and `total > 0`.
+**RS-PAY_BOUNTY-PRE-2** Pool status is `Open`.
 
-**RS-PAY_BOUNTY-POST-1** `P[Bounty(market_id)].paid` = `true`.
-**RS-PAY_BOUNTY-POST-2** `token.transfer(resolver, caller, amount)` executed (bounty paid out; effects before interactions).
+**RS-PAY_BOUNTY-POST-1** Pool status = `Paid`.
+**RS-PAY_BOUNTY-POST-2** `token.transfer(resolver, caller, total)` executed (bounty paid out; effects before interactions).
 
 **RS-PAY_BOUNTY-EVT-1** `BountyPaid { market_id, caller, amount }`.
 
@@ -289,17 +289,15 @@ Pays the bounty to the caller if one exists and hasn't been paid.
 
 ### `refund_bounty` (Internal; called by guardian_void_market)
 
-Refunds unpaid bounty to the funder.
+Marks an unpaid pool `Refundable`; the void transaction makes no transfer.
 
 **RS-REFUND_BOUNTY-AUTH-1** None (internal).
 
-**RS-REFUND_BOUNTY-PRE-1** `P[Bounty(market_id)]` exists.
-**RS-REFUND_BOUNTY-PRE-2** `P[Bounty(market_id)].paid == false`.
+**RS-REFUND_BOUNTY-PRE-1** `P[BountyV2(market_id)]` exists (or a legacy `P[Bounty(market_id)]`) with status `Open`.
 
-**RS-REFUND_BOUNTY-POST-1** `P[Bounty(market_id)].paid` = `true`.
-**RS-REFUND_BOUNTY-POST-2** `token.transfer(resolver, funder, amount)` executed.
+**RS-REFUND_BOUNTY-POST-1** Pool status = `Refundable`; no token transfer happens on the void.
 
-**RS-REFUND_BOUNTY-EVT-1** `BountyRefunded { market_id, funder, amount }`.
+**RS-REFUND_BOUNTY-EVT-1** `BountyRefundable { market_id, total }`.
 
 ---
 
@@ -321,22 +319,28 @@ Admin: sets the token address for bounty escrows.
 
 ### `reclaim_bounty`
 
-Returns an unpaid escrow to its funder once the market is final. This covers markets finalized through `resolve_price` or `finalize_signers` rather than their `_for` variants, which would otherwise leave the escrow stranded.
+Each funder pulls its own share of an unpaid pool once the market is final. This covers markets voided by the guardian and markets finalized through `resolve_price` or `finalize_signers` rather than their `_for` variants.
 
 **RS-RECLAIM_BOUNTY-AUTH-1** `auth(funder)`.
 
 **RS-RECLAIM_BOUNTY-PRE-1** `P[Market(market_id)]` status is terminal (`Finalized`) else `BountyNotFinal(49)`.
-**RS-RECLAIM_BOUNTY-PRE-2** `P[Bounty(market_id)]` exists else `NoBounty(48)`.
-**RS-RECLAIM_BOUNTY-PRE-3** `P[Bounty(market_id)].funder == funder` else `BountyFunderMismatch(47)`.
+**RS-RECLAIM_BOUNTY-PRE-2** A pool exists (`P[BountyV2(market_id)]` or a legacy `P[Bounty(market_id)]`) else `NoBounty(48)`.
+**RS-RECLAIM_BOUNTY-PRE-3** The caller has a positive share, except on a `Paid` pool, which settles to `Ok(0)`.
 
-**RS-RECLAIM_BOUNTY-POST-1** If `paid == false`: `P[Bounty(market_id)].paid` = `true` and `token.transfer(resolver, funder, amount)` executed. Returns `amount`.
-**RS-RECLAIM_BOUNTY-POST-2** If `paid == true`: no transfer, returns `0`.
+**RS-RECLAIM_BOUNTY-POST-1** On an `Open` or `Refundable` pool: an `Open` pool flips to `Refundable`; `P[BountyShare(market_id, funder)]` is removed; `total` and `funders` are reduced by the share; `token.transfer(resolver, funder, share)` executed; returns `share`. The pool entry is removed when the last share is taken.
+**RS-RECLAIM_BOUNTY-POST-2** On a `Paid` pool: no transfer, returns `0`, stale share entry removed.
 
 **RS-RECLAIM_BOUNTY-EVT-1** `BountyRefunded { market_id, funder, amount }` when `amount > 0`.
 
 **RS-RECLAIM_BOUNTY-ERR-1** `BountyNotFinal(49)` if the market is not final.
-**RS-RECLAIM_BOUNTY-ERR-2** `NoBounty(48)` if no escrow exists.
-**RS-RECLAIM_BOUNTY-ERR-3** `BountyFunderMismatch(47)` if the caller is not the funder.
+**RS-RECLAIM_BOUNTY-ERR-2** `NoBounty(48)` if no pool exists.
+**RS-RECLAIM_BOUNTY-ERR-3** `NoBounty(48)` if the caller has no share in a `Refundable` pool.
+
+---
+
+### Bounty views
+
+`bounty_pool(market_id)` returns `BountyPool { total, funders, status }` (a legacy escrow reads as a one-funder pool) or `None`. `bounty_share(market_id, funder)` returns the funder's contribution (0 once reclaimed, and 0 for a paid legacy escrow).
 
 ---
 

@@ -1369,6 +1369,16 @@ export interface Client {
   propose_market_resolver: ({market_id, new_resolver}: {market_id: u64, new_resolver: string}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
 
   /**
+   * Construct and simulate a cancel_resolver_proposal transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   */
+  cancel_resolver_proposal: (options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
+
+  /**
+   * Construct and simulate a cancel_treasury_proposal transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   */
+  cancel_treasury_proposal: (options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
+
+  /**
    * Construct and simulate a snapshot_legacy_resolver transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    */
   snapshot_legacy_resolver: ({market_id}: {market_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Result<string>>>
@@ -1538,6 +1548,8 @@ export class Client extends ContractClient {
         "AAAAAAAAAIVSZW1vdmVzIHZhbHVlbGVzcyBwb3NpdGlvbiBlbnRyaWVzIGZyb20gYSBjbG9zZWQgbWFya2V0LiBUaGlzIGlzCnBlcm1pc3Npb25sZXNzIGFuZCBkb2VzIG5vdCByZWZ1bmQgcmVudDsgaXQgb25seSByZWR1Y2VzIGxpdmUgc3RhdGUuAAAAAAAAFnB1cmdlX2Nsb3NlZF9wb3NpdGlvbnMAAAAAAAIAAAAAAAAACW1hcmtldF9pZAAAAAAAAAYAAAAAAAAAB2hvbGRlcnMAAAAD6gAAABMAAAABAAAD6QAAAAQAAAAD",
         "AAAAAAAAAV5TZXRzIHRoZSBWMiBicmVha2VyIGRlZmF1bHRzIGNvcGllZCBpbnRvIG1hcmtldHMgY3JlYXRlZCBhZnRlciB0aGUKY2FsbCAoaXNzdWUgIzM3Myk6IHNhbWUgYnBzIHZhbGlkYXRpb24gYXMgYHNldF9kZWZhdWx0X2JyZWFrZXJgLApwbHVzIGJvdW5kcyBvbiB0aGUgYW5jaG9yIGl0c2VsZi4gQSBgVHdhcGAgd2luZG93IG11c3QgYmUgYmV0d2Vlbgo2MCBzZWNvbmRzIGFuZCAyNCBob3VycyAobG9uZyBlbm91Z2ggdG8gYmUgYSByZWFsIGF2ZXJhZ2UsIHNob3J0CmVub3VnaCB0byBzdGF5IHJlc3BvbnNpdmUpLCBhbmQgYG1pbl90d2FwX29ic2AgbXVzdCBub3QgZXhjZWVkIHRoZQpyaW5nJ3Mgb3duIGNhcGFjaXR5LgAAAAAAFnNldF9kZWZhdWx0X2JyZWFrZXJfdjIAAAAAAAEAAAAAAAAAB2JyZWFrZXIAAAAH0AAAAA9CcmVha2VyQ29uZmlnVjIAAAAAAQAAA+kAAAACAAAAAw==",
         "AAAAAAAAAAAAAAAXcHJvcG9zZV9tYXJrZXRfcmVzb2x2ZXIAAAAAAgAAAAAAAAAJbWFya2V0X2lkAAAAAAAABgAAAAAAAAAMbmV3X3Jlc29sdmVyAAAAEwAAAAEAAAPpAAAAAgAAAAM=",
+        "AAAAAAAAAAAAAAAYY2FuY2VsX3Jlc29sdmVyX3Byb3Bvc2FsAAAAAAAAAAEAAAPpAAAAAgAAAAM=",
+        "AAAAAAAAAAAAAAAYY2FuY2VsX3RyZWFzdXJ5X3Byb3Bvc2FsAAAAAAAAAAEAAAPpAAAAAgAAAAM=",
         "AAAAAAAAAAAAAAAYc25hcHNob3RfbGVnYWN5X3Jlc29sdmVyAAAAAQAAAAAAAAAJbWFya2V0X2lkAAAAAAAABgAAAAEAAAPpAAAAEwAAAAM=",
         "AAAAAAAAAQVTZXRzIHRoZSBgT3JhY2xlU3RhdGVWMjo6YnVja2V0X3NlY3NgIHNuYXBzaG90dGVkIGludG8gbWFya2V0cwpjcmVhdGVkIGFmdGVyIHRoZSBjYWxsIChpc3N1ZSAjMzc0KS4gTXVzdCBiZSB3aXRoaW4gWzUsIDM2MDBdCnNlY29uZHM6IGxvbmcgZW5vdWdoIHRoYXQgYnVzeSB0cmFkaW5nIGNhbm5vdCBjeWNsZSB0aHJvdWdoIHRoZQp3aG9sZSByaW5nIGluIG1pbnV0ZXMsIHNob3J0IGVub3VnaCB0byBzdGF5IGEgbWVhbmluZ2Z1bCByZWNlbnQKaGlzdG9yeS4AAAAAAAAZc2V0X2RlZmF1bHRfb3JhY2xlX2J1Y2tldAAAAAAAAAEAAAAAAAAABHNlY3MAAAAEAAAAAQAAA+kAAAACAAAAAw==",
         "AAAAAAAAAI5BZmZlY3RzIG1hcmtldHMgY3JlYXRlZCBhZnRlciB0aGUgY2FsbDsgZXhpc3RpbmcgbWFya2V0cyBrZWVwIHRoZQpob3Jpem9uIHNuYXBzaG90dGVkIGF0IHRoZWlyIGNyZWF0aW9uLiBNdXN0IGJlIHdpdGhpbgpbMTgwIGRheXMsIDE4MjUgZGF5c10uAAAAAAAac2V0X2RlZmF1bHRfcmVkZWVtX2hvcml6b24AAAAAAAEAAAAAAAAABHNlY3MAAAAGAAAAAQAAA+kAAAACAAAAAw==",
@@ -1631,6 +1643,8 @@ export class Client extends ContractClient {
         purge_closed_positions: this.txFromJSON<Result<u32>>,
         set_default_breaker_v2: this.txFromJSON<Result<void>>,
         propose_market_resolver: this.txFromJSON<Result<void>>,
+        cancel_resolver_proposal: this.txFromJSON<Result<void>>,
+        cancel_treasury_proposal: this.txFromJSON<Result<void>>,
         snapshot_legacy_resolver: this.txFromJSON<Result<string>>,
         set_default_oracle_bucket: this.txFromJSON<Result<void>>,
         set_default_redeem_horizon: this.txFromJSON<Result<void>>,

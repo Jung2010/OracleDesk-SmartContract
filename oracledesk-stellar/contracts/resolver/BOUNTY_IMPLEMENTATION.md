@@ -413,3 +413,32 @@ mod test {
 
 **Author:** OracleDesk Contributors  
 **Status:** Specification complete; implementation in progress
+
+---
+
+## Update (#514): pooled bounties
+
+Issue #514 replaces the single-funder escrow above with per-funder shares.
+
+- `DataKey::BountyV2(market_id)` holds `BountyPool { total, funders, status }`
+  with `BountyStatus::{Open, Paid, Refundable}`; each contribution lives in
+  `DataKey::BountyShare(market_id, funder)`.
+- `fund_bounty` no longer returns `BountyFunderMismatch`. A new funder's first
+  contribution must be at least `MIN_BOUNTY_CONTRIBUTION` (10,000,000, 1 USDC)
+  else `BountyBelowMinimum` (58); a pool holds at most `MAX_BOUNTY_FUNDERS`
+  (64) distinct funders else `BountyFundersFull` (57). Top-ups by an existing
+  funder have no minimum.
+- `pay_finalizer` (via `release_bounty`) pays the whole `total` to the caller
+  and marks the pool `Paid`. Shares are not touched.
+- `guardian_void_market` (via `refund_bounty`) only flips an `Open` pool to
+  `Refundable` and publishes `BountyRefundable { market_id, total }`; it makes
+  no transfer.
+- `reclaim_bounty(funder, market_id)` returns that funder's share. A terminal
+  market whose pool is still `Open` flips it to `Refundable` on the first
+  reclaim. On a `Paid` pool it returns 0 and drops the stale share entry.
+- Legacy `DataKey::Bounty(market_id)` escrows are read as a one-funder pool
+  and converted on the first write (`convert_legacy_bounty`); a paid legacy
+  escrow converts to `Paid` with no share.
+- Views: `bounty_pool(market_id) -> Option<BountyPool>` and
+  `bounty_share(market_id, funder) -> i128`.
+- `ttl_class` maps `BountyV2(_)` and `BountyShare(_, _)` to `"market"`.

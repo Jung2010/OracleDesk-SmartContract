@@ -675,6 +675,32 @@ pub struct BountyEscrow {
     pub paid: bool,
 }
 
+/// #514: lifecycle of a market's pooled resolution bounty. `Open` accepts
+/// contributions, `Paid` went to the finalizer, `Refundable` lets each funder
+/// pull back its own share.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BountyStatus {
+    Open,
+    Paid,
+    Refundable,
+}
+
+/// #514: aggregate of a market's pooled bounty. One contribution per funder
+/// lives under `DataKey::BountyShare(market_id, funder)`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BountyPool {
+    pub total: i128,
+    pub funders: u32,
+    pub status: BountyStatus,
+}
+
+/// #514: smallest first contribution from a new funder (1 USDC at 7 decimals).
+pub const MIN_BOUNTY_CONTRIBUTION: i128 = 10_000_000;
+/// #514: most distinct funders one market's bounty pool may hold.
+pub const MAX_BOUNTY_FUNDERS: u32 = 64;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -751,20 +777,24 @@ pub enum Error {
     NotVetoMember = 55,
     /// #344: this member already vetoed the scheduled act.
     AlreadyVetoed = 56,
+    /// #514: the market's bounty pool already has `MAX_BOUNTY_FUNDERS` funders.
+    BountyFundersFull = 57,
+    /// #514: a new funder's first contribution is below `MIN_BOUNTY_CONTRIBUTION`.
+    BountyBelowMinimum = 58,
     // ── Cross-contract error range (ADR 0006, 1001..=1999) ──────────────────
-    MarketCoreMarketNotFound      = 1044,
-    MarketCoreNotFinal            = 1045,
-    MarketCoreMarketNotOpen       = 1046,
-    MarketCoreMarketClosed        = 1047,
+    MarketCoreMarketNotFound = 1044,
+    MarketCoreNotFinal = 1045,
+    MarketCoreMarketNotOpen = 1046,
+    MarketCoreMarketClosed = 1047,
     MarketCoreInsufficientLiquidity = 1048,
-    MarketCoreInsufficientShares  = 1049,
-    MarketCoreAlreadyClaimed      = 1050,
-    MarketCoreNothingToRedeem     = 1051,
-    MarketCoreInvalidAmount       = 1052,
-    MarketCoreOverflow            = 1053,
-    MarketCoreSlippageExceeded    = 1054,
-    MarketCoreCallFailed          = 1055,
-    RegistryCallFailed            = 1056,
+    MarketCoreInsufficientShares = 1049,
+    MarketCoreAlreadyClaimed = 1050,
+    MarketCoreNothingToRedeem = 1051,
+    MarketCoreInvalidAmount = 1052,
+    MarketCoreOverflow = 1053,
+    MarketCoreSlippageExceeded = 1054,
+    MarketCoreCallFailed = 1055,
+    RegistryCallFailed = 1056,
 }
 
 #[contracttype]
@@ -873,6 +903,11 @@ pub enum DataKey {
     PendingGuardianAct(u64),
     /// #344: a veto-committee member's veto of a market's scheduled act.
     GuardianVeto(u64, Address),
+    /// #514: aggregate of a market's pooled bounty. Appended last to preserve
+    /// existing discriminant positions.
+    BountyV2(u64),
+    /// #514: one funder's contribution to a market's bounty pool. Appended last.
+    BountyShare(u64, Address),
 }
 
 /// #297: A committee member set snapshotted at a specific epoch. Loaded from
@@ -1307,6 +1342,16 @@ pub struct BountyRefunded {
     pub amount: i128,
 }
 
+/// #514: a voided market's pooled bounty became refundable; each funder pulls
+/// its own share with `reclaim_bounty`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BountyRefundable {
+    #[topic]
+    pub market_id: u64,
+    pub total: i128,
+}
+
 /// SEP-40 Oracle Consumer interface, as implemented by Reflector feeds.
 /// `decimals` and `resolution` are the feed's fixed-point scale and record
 /// grid; `price` returns a record only for a timestamp exactly on one
@@ -1599,7 +1644,9 @@ impl Resolver {
             match act.kind {
                 GuardianActKind::CancelProposal => Self::do_cancel(&env, market_id)?,
                 GuardianActKind::Void => Self::do_void(&env, market_id, act.reason)?,
-                GuardianActKind::SettleDispute => Self::apply_verdict(&env, market_id, act.verdict)?,
+                GuardianActKind::SettleDispute => {
+                    Self::apply_verdict(&env, market_id, act.verdict)?
+                }
             }
         }
         GuardianActExecuted {
@@ -1639,7 +1686,8 @@ impl Resolver {
     ) -> Result<(), Error> {
         Self::assert_unconfigured(&env, market_id)?;
         Self::validate_scaled_rule(&spec)?;
-        let close_time = Self::assert_matches_commitment(&env, market_id, &scaled_spec_hash(&env, &spec))?;
+        let close_time =
+            Self::assert_matches_commitment(&env, market_id, &scaled_spec_hash(&env, &spec))?;
         Self::store_scaled_rule(&env, market_id, &spec, close_time);
         Self::bump_market_entries(&env, market_id, close_time);
         Ok(())
@@ -1661,7 +1709,8 @@ impl Resolver {
     pub fn register_twap_spec(env: Env, market_id: u64, spec: TwapConfig) -> Result<(), Error> {
         Self::assert_unconfigured(&env, market_id)?;
         let resolution = Self::validate_twap_rule(&env, &spec)?;
-        let close_time = Self::assert_matches_commitment(&env, market_id, &twap_spec_hash(&env, &spec))?;
+        let close_time =
+            Self::assert_matches_commitment(&env, market_id, &twap_spec_hash(&env, &spec))?;
         Self::store_twap_rule(&env, market_id, &spec, close_time);
         // #321: pin the grid read for the feasibility check, so a later
         // `resolution()` change cannot move which slots count.
@@ -1725,7 +1774,8 @@ impl Resolver {
         Self::assert_unconfigured(&env, market_id)?;
         Self::validate_committee_ref(&env, &spec)?;
         let rule = ResolutionSpec::Committee(spec);
-        let close_time = Self::assert_matches_commitment(&env, market_id, &legacy_spec_hash(&env, &rule))?;
+        let close_time =
+            Self::assert_matches_commitment(&env, market_id, &legacy_spec_hash(&env, &rule))?;
         Self::store_rule(&env, market_id, &rule, close_time);
         Ok(())
     }
@@ -2116,7 +2166,13 @@ impl Resolver {
     ) -> Result<(), Error> {
         Self::require_guardian(env, market_id, signers)?;
         Self::check_cancel(env, market_id, reason, true)?;
-        if Self::schedule_if_large(env, market_id, GuardianActKind::CancelProposal, reason, Verdict::Invalid)? {
+        if Self::schedule_if_large(
+            env,
+            market_id,
+            GuardianActKind::CancelProposal,
+            reason,
+            Verdict::Invalid,
+        )? {
             return Ok(());
         }
         Self::do_cancel(env, market_id)
@@ -2202,7 +2258,13 @@ impl Resolver {
     ) -> Result<(), Error> {
         Self::require_guardian(env, market_id, signers)?;
         Self::check_void(env, market_id, reason, true)?;
-        if Self::schedule_if_large(env, market_id, GuardianActKind::Void, reason, Verdict::Invalid)? {
+        if Self::schedule_if_large(
+            env,
+            market_id,
+            GuardianActKind::Void,
+            reason,
+            Verdict::Invalid,
+        )? {
             return Ok(());
         }
         Self::do_void(env, market_id, reason)
@@ -2324,7 +2386,8 @@ impl Resolver {
             (cfg, false)
         } else if let Ok(hybrid) = Self::load::<HybridConfig>(&env, DataKey::Hybrid(market_id)) {
             (hybrid.price, true)
-        } else if let Ok(hybrid) = Self::load::<HybridConfigV2>(&env, DataKey::HybridV2(market_id)) {
+        } else if let Ok(hybrid) = Self::load::<HybridConfigV2>(&env, DataKey::HybridV2(market_id))
+        {
             (hybrid.price, true)
         } else {
             return Err(Error::WrongMode);
@@ -3482,7 +3545,11 @@ impl Resolver {
         }
         let authority = Self::signer_authority(&env, market_id)?;
         let proposal = Self::load_proposal(&env, market_id).ok_or(Error::NoProposal)?;
-        if env.ledger().timestamp() < proposal.proposed_at.saturating_add(authority.dispute_window()) {
+        if env.ledger().timestamp()
+            < proposal
+                .proposed_at
+                .saturating_add(authority.dispute_window())
+        {
             return Err(Error::DisputeWindowOpen);
         }
         if !Self::has_quorum(&env, &authority, market_id, proposal.outcome) {
@@ -3719,9 +3786,10 @@ impl Resolver {
         Ok(())
     }
 
-    /// #149: escrows `amount` of the bounty token for `market_id`. Anyone may
-    /// fund a market before its `close_time`. An escrow has a single funder
-    /// (refunds go back to it), so a top-up must come from that same address.
+    /// #514: escrows `amount` of the bounty token for `market_id`. Anyone may
+    /// fund a market before its `close_time`. Contributions are pooled per
+    /// funder: a first contribution must be at least `MIN_BOUNTY_CONTRIBUTION`
+    /// and at most `MAX_BOUNTY_FUNDERS` distinct addresses may fund a market.
     pub fn fund_bounty(
         env: Env,
         funder: Address,
@@ -3742,33 +3810,42 @@ impl Resolver {
         if Self::resolution_state(&env, market_id).is_terminal() {
             return Err(Error::AlreadyFinalized);
         }
-        let key = DataKey::Bounty(market_id);
-        let total = match env.storage().persistent().get::<_, BountyEscrow>(&key) {
-            Some(escrow) => {
-                if escrow.funder != funder {
-                    return Err(Error::BountyFunderMismatch);
-                }
-                escrow
-                    .amount
-                    .checked_add(amount)
-                    .ok_or(Error::InvalidBounty)?
-            }
-            None => amount,
-        };
-        token::Client::new(&env, &token).transfer(
-            &funder,
-            env.current_contract_address(),
-            &amount,
-        );
-        env.storage().persistent().set(
-            &key,
-            &BountyEscrow {
-                amount: total,
-                funder: funder.clone(),
-                paid: false,
+        let target = ttl::market_target(&env, market.close_time);
+        let mut pool = match Self::load_pool(&env, market_id) {
+            Some((pool, legacy)) => match legacy {
+                Some(escrow) => Self::convert_legacy_bounty(&env, market_id, escrow, target),
+                None => pool,
             },
-        );
-        ttl::bump_persistent(&env, &key, ttl::market_target(&env, market.close_time));
+            None => BountyPool {
+                total: 0,
+                funders: 0,
+                status: BountyStatus::Open,
+            },
+        };
+        if pool.status != BountyStatus::Open {
+            return Err(Error::AlreadyFinalized);
+        }
+        let share_key = DataKey::BountyShare(market_id, funder.clone());
+        let prev: i128 = env.storage().persistent().get(&share_key).unwrap_or(0);
+        if prev == 0 {
+            if amount < MIN_BOUNTY_CONTRIBUTION {
+                return Err(Error::BountyBelowMinimum);
+            }
+            if pool.funders >= MAX_BOUNTY_FUNDERS {
+                return Err(Error::BountyFundersFull);
+            }
+            pool.funders += 1;
+        }
+        let total = pool.total.checked_add(amount).ok_or(Error::InvalidBounty)?;
+        pool.total = total;
+        let share = prev.checked_add(amount).ok_or(Error::InvalidBounty)?;
+        token::Client::new(&env, &token).transfer(&funder, env.current_contract_address(), &amount);
+        env.storage().persistent().set(&share_key, &share);
+        env.storage()
+            .persistent()
+            .set(&DataKey::BountyV2(market_id), &pool);
+        ttl::bump_persistent(&env, &share_key, target);
+        ttl::bump_persistent(&env, &DataKey::BountyV2(market_id), target);
         BountyFunded {
             market_id,
             funder,
@@ -3803,33 +3880,91 @@ impl Resolver {
         Ok(outcome)
     }
 
-    /// #149: returns an unpaid escrow to its funder once the market is final.
-    /// This covers a market finalized through `resolve_price` or
-    /// `finalize_signers` rather than their `_for` variants, which would
-    /// otherwise leave the escrow stranded. Returns the amount refunded.
+    /// #514: returns a funder's own share of an unpaid pool once the market is
+    /// final. A pool left `Open` on a terminal market flips to `Refundable` on
+    /// the first reclaim. On a `Paid` pool this returns 0 and drops the
+    /// caller's stale share entry. Returns the amount refunded.
     pub fn reclaim_bounty(env: Env, funder: Address, market_id: u64) -> Result<i128, Error> {
         funder.require_auth();
         if !Self::resolution_state(&env, market_id).is_terminal() {
             return Err(Error::BountyNotFinal);
         }
-        let escrow: BountyEscrow = env
+        let (mut pool, legacy) = Self::load_pool(&env, market_id).ok_or(Error::NoBounty)?;
+        if let Some(escrow) = legacy {
+            let target = Self::market_close_time(&env, market_id)
+                .map(|t| ttl::market_target(&env, t))
+                .unwrap_or_else(|_| ttl::market_target(&env, 0));
+            pool = Self::convert_legacy_bounty(&env, market_id, escrow, target);
+        }
+        let share_key = DataKey::BountyShare(market_id, funder.clone());
+        let share: i128 = env.storage().persistent().get(&share_key).unwrap_or(0);
+        match pool.status {
+            BountyStatus::Paid => {
+                if share > 0 {
+                    env.storage().persistent().remove(&share_key);
+                }
+                return Ok(0);
+            }
+            BountyStatus::Open => {
+                pool.status = BountyStatus::Refundable;
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::BountyV2(market_id), &pool);
+            }
+            BountyStatus::Refundable => {}
+        }
+        if share <= 0 {
+            return Err(Error::NoBounty);
+        }
+        let token = Self::bounty_token(&env)?;
+        env.storage().persistent().remove(&share_key);
+        pool.total = pool.total.saturating_sub(share);
+        pool.funders = pool.funders.saturating_sub(1);
+        if pool.funders == 0 && pool.total == 0 {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::BountyV2(market_id));
+        } else {
+            env.storage()
+                .persistent()
+                .set(&DataKey::BountyV2(market_id), &pool);
+        }
+        token::Client::new(&env, &token).transfer(&env.current_contract_address(), &funder, &share);
+        BountyRefunded {
+            market_id,
+            funder,
+            amount: share,
+        }
+        .publish(&env);
+        Ok(share)
+    }
+
+    /// #514: pure view of a market's bounty pool; `None` when never funded.
+    pub fn bounty_pool(env: Env, market_id: u64) -> Option<BountyPool> {
+        Self::load_pool(&env, market_id).map(|(pool, _)| pool)
+    }
+
+    /// #514: pure view of one funder's contribution to a market's pool.
+    pub fn bounty_share(env: Env, market_id: u64, funder: Address) -> i128 {
+        if env
             .storage()
             .persistent()
-            .get(&DataKey::Bounty(market_id))
-            .ok_or(Error::NoBounty)?;
-        if escrow.funder != funder {
-            return Err(Error::BountyFunderMismatch);
+            .has(&DataKey::BountyV2(market_id))
+        {
+            return env
+                .storage()
+                .persistent()
+                .get(&DataKey::BountyShare(market_id, funder))
+                .unwrap_or(0);
         }
-        let amount = Self::release_bounty(&env, market_id, &funder)?;
-        if amount > 0 {
-            BountyRefunded {
-                market_id,
-                funder,
-                amount,
-            }
-            .publish(&env);
+        match env
+            .storage()
+            .persistent()
+            .get::<_, BountyEscrow>(&DataKey::Bounty(market_id))
+        {
+            Some(escrow) if !escrow.paid && escrow.funder == funder => escrow.amount,
+            _ => 0,
         }
-        Ok(amount)
     }
 
     /// Pure view: no TTL extensions. The instance and the market's entries
@@ -4105,21 +4240,36 @@ impl Resolver {
             .ok_or(Error::BountyTokenNotSet)
     }
 
-    /// #149: moves an unpaid escrow to `to` and marks it paid. The mark is
-    /// written before the transfer (effects before interactions). Returns the
-    /// amount moved, which is zero when there is no unpaid escrow.
+    /// #514: moves a market's unpaid pool to `to` and marks it paid. The mark
+    /// is written before the transfer (effects before interactions). Returns
+    /// the amount moved, which is zero when there is no unpaid pool.
     fn release_bounty(env: &Env, market_id: u64, to: &Address) -> Result<i128, Error> {
-        let key = DataKey::Bounty(market_id);
-        let Some(mut escrow) = env.storage().persistent().get::<_, BountyEscrow>(&key) else {
+        let Some((mut pool, legacy)) = Self::load_pool(env, market_id) else {
             return Ok(0);
         };
-        if escrow.paid || escrow.amount <= 0 {
+        if pool.status != BountyStatus::Open || pool.total <= 0 {
             return Ok(0);
         }
         let token = Self::bounty_token(env)?;
-        let amount = escrow.amount;
-        escrow.paid = true;
-        env.storage().persistent().set(&key, &escrow);
+        let amount = pool.total;
+        pool.status = BountyStatus::Paid;
+        match legacy {
+            Some(escrow) => {
+                env.storage().persistent().set(
+                    &DataKey::Bounty(market_id),
+                    &BountyEscrow {
+                        amount: escrow.amount,
+                        funder: escrow.funder,
+                        paid: true,
+                    },
+                );
+            }
+            None => {
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::BountyV2(market_id), &pool);
+            }
+        }
         token::Client::new(env, &token).transfer(&env.current_contract_address(), to, &amount);
         Ok(amount)
     }
@@ -4143,25 +4293,98 @@ impl Resolver {
         Ok(())
     }
 
-    /// #149: refunds an unpaid escrow to its funder, used when a market is voided.
+    /// #514: a guardian void turns the pool `Refundable` instead of pushing a
+    /// transfer per funder; each funder then pulls its own share.
     fn refund_bounty(env: &Env, market_id: u64) -> Result<(), Error> {
-        let Some(escrow) = env
-            .storage()
-            .persistent()
-            .get::<_, BountyEscrow>(&DataKey::Bounty(market_id))
-        else {
+        let Some((pool, legacy)) = Self::load_pool(env, market_id) else {
             return Ok(());
         };
-        let amount = Self::release_bounty(env, market_id, &escrow.funder)?;
-        if amount > 0 {
-            BountyRefunded {
-                market_id,
-                funder: escrow.funder,
-                amount,
-            }
-            .publish(env);
+        if pool.status != BountyStatus::Open {
+            return Ok(());
         }
+        let mut pool = match legacy {
+            Some(escrow) => {
+                let target = Self::market_close_time(env, market_id)
+                    .map(|t| ttl::market_target(env, t))
+                    .unwrap_or_else(|_| ttl::market_target(env, 0));
+                Self::convert_legacy_bounty(env, market_id, escrow, target)
+            }
+            None => pool,
+        };
+        pool.status = BountyStatus::Refundable;
+        env.storage()
+            .persistent()
+            .set(&DataKey::BountyV2(market_id), &pool);
+        BountyRefundable {
+            market_id,
+            total: pool.total,
+        }
+        .publish(env);
         Ok(())
+    }
+
+    /// #514: loads a market's pooled bounty. A legacy single-funder
+    /// `Bounty` escrow is read as a one-funder pool when no V2 pool exists.
+    fn load_pool(env: &Env, market_id: u64) -> Option<(BountyPool, Option<BountyEscrow>)> {
+        if let Some(pool) = env
+            .storage()
+            .persistent()
+            .get::<_, BountyPool>(&DataKey::BountyV2(market_id))
+        {
+            return Some((pool, None));
+        }
+        env.storage()
+            .persistent()
+            .get::<_, BountyEscrow>(&DataKey::Bounty(market_id))
+            .map(|escrow| {
+                let status = if escrow.paid {
+                    BountyStatus::Paid
+                } else {
+                    BountyStatus::Open
+                };
+                (
+                    BountyPool {
+                        total: escrow.amount,
+                        funders: 1,
+                        status,
+                    },
+                    Some(escrow),
+                )
+            })
+    }
+
+    /// #514: rewrites a legacy `Bounty` escrow into the pooled layout. An
+    /// unpaid escrow becomes its funder's share; a paid one keeps no share so
+    /// its funder cannot reclaim twice.
+    fn convert_legacy_bounty(
+        env: &Env,
+        market_id: u64,
+        escrow: BountyEscrow,
+        target: u32,
+    ) -> BountyPool {
+        let status = if escrow.paid {
+            BountyStatus::Paid
+        } else {
+            BountyStatus::Open
+        };
+        if !escrow.paid && escrow.amount > 0 {
+            let share_key = DataKey::BountyShare(market_id, escrow.funder.clone());
+            env.storage().persistent().set(&share_key, &escrow.amount);
+            ttl::bump_persistent(env, &share_key, target);
+        }
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Bounty(market_id));
+        let pool = BountyPool {
+            total: escrow.amount,
+            funders: 1,
+            status,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::BountyV2(market_id), &pool);
+        ttl::bump_persistent(env, &DataKey::BountyV2(market_id), target);
+        pool
     }
 
     fn deadline(market: &market_core::Market) -> u64 {
@@ -4361,7 +4584,9 @@ impl Resolver {
         if let Some(cfg) = storage.get::<_, HybridConfigV2>(&DataKey::HybridV2(market_id)) {
             let snapshot = if let FallbackAuthority::Committee(ref ref_spec) = cfg.fallback {
                 let close_time = Self::market_close_time(env, market_id)?;
-                Some(Self::committee_snapshot(env, market_id, ref_spec, close_time)?)
+                Some(Self::committee_snapshot(
+                    env, market_id, ref_spec, close_time,
+                )?)
             } else {
                 None
             };
@@ -4873,9 +5098,7 @@ impl Resolver {
                     && cfg.fallback_after > 0
                     && cfg.fallback_after >= cfg.price.max_staleness
             }
-            ResolutionSpec::HybridV2(cfg) => {
-                Self::validate_hybrid_v2(env, cfg).is_ok()
-            }
+            ResolutionSpec::HybridV2(cfg) => Self::validate_hybrid_v2(env, cfg).is_ok(),
         };
         if valid {
             Ok(())
@@ -4992,6 +5215,9 @@ impl Resolver {
             DataKey::MarketGuardian(_) => "market",
             DataKey::PendingGuardianAct(_) => "market",
             DataKey::GuardianVeto(_, _) => "market",
+            // #514
+            DataKey::BountyV2(_) => "market",
+            DataKey::BountyShare(_, _) => "market",
         }
     }
 
@@ -5240,8 +5466,10 @@ impl Resolver {
         ref_spec: &CommitteeRef,
         close_time: u64,
     ) -> Result<CommitteeSnapshot, Error> {
-        if let Some((committee_id, epoch)) =
-            env.storage().persistent().get::<_, (u64, u32)>(&DataKey::MarketEpoch(market_id))
+        if let Some((committee_id, epoch)) = env
+            .storage()
+            .persistent()
+            .get::<_, (u64, u32)>(&DataKey::MarketEpoch(market_id))
         {
             return Self::load_snapshot(env, committee_id, epoch);
         }
@@ -5342,13 +5570,19 @@ impl Resolver {
                 // The snapshot is already loaded; pin it to storage so future
                 // reads use the pinned epoch. The epoch bound check is already
                 // enforced by compute_pinned_epoch inside committee_snapshot.
-                if !env.storage().persistent().has(&DataKey::MarketEpoch(market_id)) {
+                if !env
+                    .storage()
+                    .persistent()
+                    .has(&DataKey::MarketEpoch(market_id))
+                {
                     let close_time = Self::market_close_time(env, market_id)?;
                     Self::pin_epoch_for_market(env, market_id, ref_spec, close_time)?;
                 }
                 // Re-read the pinned snapshot to be sure we use the stored pin.
-                let pinned = if let Some((cid, ep)) =
-                    env.storage().persistent().get::<_, (u64, u32)>(&DataKey::MarketEpoch(market_id))
+                let pinned = if let Some((cid, ep)) = env
+                    .storage()
+                    .persistent()
+                    .get::<_, (u64, u32)>(&DataKey::MarketEpoch(market_id))
                 {
                     Self::load_snapshot(env, cid, ep)?
                 } else {
@@ -5601,7 +5835,9 @@ impl Resolver {
         }
         // #297: also bump the pinned snapshot's MemberAt and EpochStart entries.
         // These are shared across markets; each market bumping them is idempotent.
-        if let Some((committee_id, epoch)) = storage.get::<_, (u64, u32)>(&DataKey::MarketEpoch(market_id)) {
+        if let Some((committee_id, epoch)) =
+            storage.get::<_, (u64, u32)>(&DataKey::MarketEpoch(market_id))
+        {
             let member_key = DataKey::MemberAt(committee_id, epoch);
             if storage.has(&member_key) {
                 ttl::bump_persistent(env, &member_key, target);
@@ -5638,7 +5874,11 @@ impl Resolver {
             let end = (cursor + limit).min(total);
             while i < end {
                 if let Some(signer) = signers.get(i) {
-                    for outcome in [AttestedOutcome::Yes, AttestedOutcome::No, AttestedOutcome::Invalid] {
+                    for outcome in [
+                        AttestedOutcome::Yes,
+                        AttestedOutcome::No,
+                        AttestedOutcome::Invalid,
+                    ] {
                         let key = DataKey::AttestationV2(market_id, outcome, signer.clone());
                         if storage.has(&key) {
                             ttl::bump_persistent(&env, &key, target);
@@ -5651,7 +5891,11 @@ impl Resolver {
                 }
                 i += 1;
             }
-            if end >= total { 0 } else { end }
+            if end >= total {
+                0
+            } else {
+                end
+            }
         } else {
             0
         };
@@ -6219,7 +6463,7 @@ mod test {
         })
     }
 
-    // ---- #149: resolution bounties ----------------------------------------
+    // ---- #149/#514: resolution bounties ----------------------------------
 
     /// Funds a bounty of `amount` from a fresh address and returns that funder.
     fn funded_bounty(f: &Fixture, amount: i128) -> Address {
@@ -6231,35 +6475,86 @@ mod test {
         funder
     }
 
-    // spec: RS-FUND_BOUNTY-AUTH-1, RS-FUND_BOUNTY-POST-1, RS-FUND_BOUNTY-POST-2
+    // spec: RS-FUND_BOUNTY-AUTH-1, RS-FUND_BOUNTY-POST-1, RS-FUND_BOUNTY-POST-2, RS-FUND_BOUNTY-POST-3
     #[test]
     fn fund_bounty_escrows_tokens_in_resolver() {
         let f = fixture(|env, reflector, _a, _b| ResolutionSpec::Price(price_spec(env, reflector)));
-        let funder = funded_bounty(&f, 500);
+        let bounty = MIN_BOUNTY_CONTRIBUTION;
+        let funder = funded_bounty(&f, bounty);
         let collateral = f.market_core.get_config().collateral;
         let coll = token::Client::new(&f.env, &collateral);
-        assert_eq!(coll.balance(&f.resolver_id), 500);
+        assert_eq!(coll.balance(&f.resolver_id), bounty);
         assert_eq!(coll.balance(&funder), 0);
+        let pool = f.resolver.bounty_pool(&f.market_id).unwrap();
+        assert_eq!(pool.total, bounty);
+        assert_eq!(pool.funders, 1);
+        assert_eq!(pool.status, BountyStatus::Open);
+        assert_eq!(f.resolver.bounty_share(&f.market_id, &funder), bounty);
 
-        // A top-up from the same funder adds to the one escrow.
+        // A top-up from the same funder adds to its share, below the minimum is fine.
         StellarAssetClient::new(&f.env, &collateral).mint(&funder, &250);
         f.resolver.fund_bounty(&funder, &f.market_id, &250);
-        assert_eq!(coll.balance(&f.resolver_id), 750);
+        assert_eq!(coll.balance(&f.resolver_id), bounty + 250);
+        let pool = f.resolver.bounty_pool(&f.market_id).unwrap();
+        assert_eq!(pool.total, bounty + 250);
+        assert_eq!(pool.funders, 1);
+        assert_eq!(f.resolver.bounty_share(&f.market_id, &funder), bounty + 250);
     }
 
     // spec: RS-FUND_BOUNTY-PRE-3, RS-FUND_BOUNTY-PRE-4, RS-FUND_BOUNTY-ERR-3, RS-FUND_BOUNTY-ERR-4
     #[test]
-    fn fund_bounty_rejects_second_funder_and_non_positive_amounts() {
+    fn fund_bounty_pools_multiple_funders_and_rejects_dust() {
         let f = fixture(|env, reflector, _a, _b| ResolutionSpec::Price(price_spec(env, reflector)));
-        let funder = funded_bounty(&f, 500);
+        let bounty = MIN_BOUNTY_CONTRIBUTION;
+        let funder = funded_bounty(&f, bounty);
         let other = Address::generate(&f.env);
+        let collateral = f.market_core.get_config().collateral;
+        let sac = StellarAssetClient::new(&f.env, &collateral);
+
+        // A 1-stroop first contribution no longer fixes the funder: dust is rejected.
+        sac.mint(&other, &1);
         assert_eq!(
-            f.resolver.try_fund_bounty(&other, &f.market_id, &10),
-            Err(Ok(Error::BountyFunderMismatch))
+            f.resolver.try_fund_bounty(&other, &f.market_id, &1),
+            Err(Ok(Error::BountyBelowMinimum))
         );
         assert_eq!(
             f.resolver.try_fund_bounty(&funder, &f.market_id, &0),
             Err(Ok(Error::InvalidBounty))
+        );
+
+        // An honest second funder joins the pool.
+        sac.mint(&other, &bounty);
+        f.resolver.fund_bounty(&other, &f.market_id, &bounty);
+        let pool = f.resolver.bounty_pool(&f.market_id).unwrap();
+        assert_eq!(pool.total, 2 * bounty);
+        assert_eq!(pool.funders, 2);
+        assert_eq!(pool.status, BountyStatus::Open);
+        assert_eq!(f.resolver.bounty_share(&f.market_id, &funder), bounty);
+        assert_eq!(f.resolver.bounty_share(&f.market_id, &other), bounty);
+    }
+
+    // spec: RS-FUND_BOUNTY-PRE-4, RS-FUND_BOUNTY-ERR-4
+    #[test]
+    fn fund_bounty_caps_distinct_funders() {
+        let f = fixture(|env, reflector, _a, _b| ResolutionSpec::Price(price_spec(env, reflector)));
+        let bounty = MIN_BOUNTY_CONTRIBUTION;
+        let collateral = f.market_core.get_config().collateral;
+        f.resolver.set_bounty_token(&collateral);
+        let sac = StellarAssetClient::new(&f.env, &collateral);
+        for _ in 0..MAX_BOUNTY_FUNDERS {
+            let funder = Address::generate(&f.env);
+            sac.mint(&funder, &bounty);
+            f.resolver.fund_bounty(&funder, &f.market_id, &bounty);
+        }
+        let extra = Address::generate(&f.env);
+        sac.mint(&extra, &bounty);
+        assert_eq!(
+            f.resolver.try_fund_bounty(&extra, &f.market_id, &bounty),
+            Err(Ok(Error::BountyFundersFull))
+        );
+        assert_eq!(
+            f.resolver.bounty_pool(&f.market_id).unwrap().funders,
+            MAX_BOUNTY_FUNDERS
         );
     }
 
@@ -6282,7 +6577,9 @@ mod test {
     #[test]
     fn set_bounty_token_accepts_only_market_collateral() {
         let f = fixture(|env, reflector, _a, _b| ResolutionSpec::Price(price_spec(env, reflector)));
-        let other = f.env.register_stellar_asset_contract_v2(Address::generate(&f.env));
+        let other = f
+            .env
+            .register_stellar_asset_contract_v2(Address::generate(&f.env));
         assert_eq!(
             f.resolver.try_set_bounty_token(&other.address()),
             Err(Ok(Error::InvalidConfig))
@@ -6293,7 +6590,8 @@ mod test {
     #[test]
     fn resolve_price_for_pays_bounty_once() {
         let f = price_fixture(2_500, 1_999);
-        let funder = funded_bounty(&f, 300);
+        let bounty = MIN_BOUNTY_CONTRIBUTION;
+        let funder = funded_bounty(&f, bounty);
         let caller = Address::generate(&f.env);
         let collateral = f.market_core.get_config().collateral;
         let coll = token::Client::new(&f.env, &collateral);
@@ -6303,17 +6601,22 @@ mod test {
             f.resolver.resolve_price_for(&caller, &f.market_id),
             Outcome::Yes
         );
-        assert_eq!(coll.balance(&caller), 300);
+        assert_eq!(coll.balance(&caller), bounty);
         assert_eq!(coll.balance(&f.resolver_id), 0);
+        assert_eq!(
+            f.resolver.bounty_pool(&f.market_id).unwrap().status,
+            BountyStatus::Paid
+        );
 
         // The market is final, so a second finalization pays nothing.
         assert_eq!(
             f.resolver.try_resolve_price_for(&caller, &f.market_id),
             Err(Ok(Error::AlreadyFinalized))
         );
-        assert_eq!(coll.balance(&caller), 300);
-        // The escrow was paid, so the funder has nothing left to reclaim.
+        assert_eq!(coll.balance(&caller), bounty);
+        // The pool was paid, so the funder has nothing left to reclaim.
         assert_eq!(f.resolver.reclaim_bounty(&funder, &f.market_id), 0);
+        assert_eq!(f.resolver.bounty_share(&f.market_id, &funder), 0);
     }
 
     // spec: RS-RESOLVE_PRICE_FOR-ERR-1, RS-RECLAIM_BOUNTY-ERR-1
@@ -6321,7 +6624,8 @@ mod test {
     fn failed_resolution_pays_nothing_and_keeps_escrow() {
         // No spec is revealed, so resolution fails and the escrow must stay put.
         let f = fixture(|env, reflector, _a, _b| ResolutionSpec::Price(price_spec(env, reflector)));
-        let funder = funded_bounty(&f, 300);
+        let bounty = MIN_BOUNTY_CONTRIBUTION;
+        let funder = funded_bounty(&f, bounty);
         let caller = Address::generate(&f.env);
         let collateral = f.market_core.get_config().collateral;
         let coll = token::Client::new(&f.env, &collateral);
@@ -6332,7 +6636,7 @@ mod test {
             .try_resolve_price_for(&caller, &f.market_id)
             .is_err());
         assert_eq!(coll.balance(&caller), 0);
-        assert_eq!(coll.balance(&f.resolver_id), 300);
+        assert_eq!(coll.balance(&f.resolver_id), bounty);
         assert_eq!(
             f.resolver.try_reclaim_bounty(&funder, &f.market_id),
             Err(Ok(Error::BountyNotFinal))
@@ -6343,32 +6647,178 @@ mod test {
     #[test]
     fn reclaim_bounty_refunds_funder_after_unpaid_finalization() {
         let f = price_fixture(2_500, 1_999);
-        let funder = funded_bounty(&f, 300);
+        let bounty = MIN_BOUNTY_CONTRIBUTION;
+        let funder = funded_bounty(&f, bounty);
         f.env.ledger().set_timestamp(2_000);
         // Plain `resolve_price` does not pay the bounty to anyone.
         assert_eq!(f.resolver.resolve_price(&f.market_id), Outcome::Yes);
 
-        assert_eq!(f.resolver.reclaim_bounty(&funder, &f.market_id), 300);
+        assert_eq!(f.resolver.reclaim_bounty(&funder, &f.market_id), bounty);
         let collateral = f.market_core.get_config().collateral;
-        assert_eq!(token::Client::new(&f.env, &collateral).balance(&funder), 300);
+        assert_eq!(
+            token::Client::new(&f.env, &collateral).balance(&funder),
+            bounty
+        );
+        // The pool is drained and removed, so a second reclaim has nothing left.
+        assert_eq!(
+            f.resolver.try_reclaim_bounty(&funder, &f.market_id),
+            Err(Ok(Error::NoBounty))
+        );
     }
 
-    // spec: RS-REFUND_BOUNTY-PRE-1, RS-REFUND_BOUNTY-POST-1, RS-REFUND_BOUNTY-POST-2, RS-REFUND_BOUNTY-EVT-1
+    // spec: RS-REFUND_BOUNTY-PRE-1, RS-REFUND_BOUNTY-POST-1, RS-REFUND_BOUNTY-EVT-1
     #[test]
-    fn guardian_void_refunds_bounty_to_funder() {
+    fn guardian_void_makes_bounty_refundable_without_a_push_transfer() {
         let f = fixture(|env, reflector, _a, _b| ResolutionSpec::Price(price_spec(env, reflector)));
-        let funder = funded_bounty(&f, 300);
+        let bounty = MIN_BOUNTY_CONTRIBUTION;
+        let funder = funded_bounty(&f, bounty);
+        let collateral = f.market_core.get_config().collateral;
+        let coll = token::Client::new(&f.env, &collateral);
         // Never revealed, so the guardian may void once the reveal grace ends.
-        f.env
-            .ledger()
-            .set_timestamp(2_000 + REVEAL_GRACE_SECS + 1);
+        f.env.ledger().set_timestamp(2_000 + REVEAL_GRACE_SECS + 1);
         f.resolver
             .guardian_void_market(&f.market_id, &GuardianReason::UnrevealedSpec);
 
-        let collateral = f.market_core.get_config().collateral;
-        let coll = token::Client::new(&f.env, &collateral);
-        assert_eq!(coll.balance(&funder), 300);
+        // The void tx moves nothing; the pool is just refundable.
+        assert_eq!(
+            f.resolver.bounty_pool(&f.market_id).unwrap().status,
+            BountyStatus::Refundable
+        );
+        assert_eq!(coll.balance(&funder), 0);
+        assert_eq!(coll.balance(&f.resolver_id), bounty);
+
+        assert_eq!(f.resolver.reclaim_bounty(&funder, &f.market_id), bounty);
+        assert_eq!(coll.balance(&funder), bounty);
         assert_eq!(coll.balance(&f.resolver_id), 0);
+    }
+
+    // spec: RS-PAY_BOUNTY-PRE-1, RS-PAY_BOUNTY-POST-1, RS-PAY_BOUNTY-POST-2, RS-RECLAIM_BOUNTY-POST-2
+    #[test]
+    fn resolve_price_for_pays_the_whole_pool_to_the_finalizer() {
+        let f = price_fixture(2_500, 1_999);
+        let bounty = MIN_BOUNTY_CONTRIBUTION;
+        let first = funded_bounty(&f, bounty);
+        let second = Address::generate(&f.env);
+        let collateral = f.market_core.get_config().collateral;
+        let sac = StellarAssetClient::new(&f.env, &collateral);
+        sac.mint(&second, &bounty);
+        f.resolver.fund_bounty(&second, &f.market_id, &bounty);
+        let caller = Address::generate(&f.env);
+        f.env.ledger().set_timestamp(2_000);
+
+        assert_eq!(
+            f.resolver.resolve_price_for(&caller, &f.market_id),
+            Outcome::Yes
+        );
+        let coll = token::Client::new(&f.env, &collateral);
+        assert_eq!(coll.balance(&caller), 2 * bounty);
+        assert_eq!(coll.balance(&f.resolver_id), 0);
+        assert_eq!(
+            f.resolver.bounty_pool(&f.market_id).unwrap().status,
+            BountyStatus::Paid
+        );
+        // Stale shares are dropped lazily and never pay twice.
+        assert_eq!(f.resolver.reclaim_bounty(&first, &f.market_id), 0);
+        assert_eq!(f.resolver.reclaim_bounty(&second, &f.market_id), 0);
+        assert_eq!(f.resolver.bounty_share(&f.market_id, &first), 0);
+        assert_eq!(coll.balance(&first), 0);
+        assert_eq!(coll.balance(&second), 0);
+    }
+
+    // spec: RS-REFUND_BOUNTY-POST-1, RS-RECLAIM_BOUNTY-PRE-2, RS-RECLAIM_BOUNTY-POST-1, RS-RECLAIM_BOUNTY-ERR-2, RS-RECLAIM_BOUNTY-ERR-3
+    #[test]
+    fn guardian_void_refunds_each_funder_its_own_share() {
+        let f = fixture(|env, reflector, _a, _b| ResolutionSpec::Price(price_spec(env, reflector)));
+        let bounty = MIN_BOUNTY_CONTRIBUTION;
+        let first = funded_bounty(&f, bounty);
+        let second = Address::generate(&f.env);
+        let collateral = f.market_core.get_config().collateral;
+        let sac = StellarAssetClient::new(&f.env, &collateral);
+        sac.mint(&second, &(bounty + 5));
+        f.resolver.fund_bounty(&second, &f.market_id, &(bounty + 5));
+        let outsider = Address::generate(&f.env);
+        f.env.ledger().set_timestamp(2_000 + REVEAL_GRACE_SECS + 1);
+        f.resolver
+            .guardian_void_market(&f.market_id, &GuardianReason::UnrevealedSpec);
+        let coll = token::Client::new(&f.env, &collateral);
+        assert_eq!(coll.balance(&f.resolver_id), 2 * bounty + 5);
+
+        assert_eq!(f.resolver.reclaim_bounty(&first, &f.market_id), bounty);
+        assert_eq!(coll.balance(&first), bounty);
+        assert_eq!(f.resolver.reclaim_bounty(&second, &f.market_id), bounty + 5);
+        assert_eq!(coll.balance(&second), bounty + 5);
+        assert_eq!(coll.balance(&f.resolver_id), 0);
+        assert_eq!(
+            f.resolver.try_reclaim_bounty(&first, &f.market_id),
+            Err(Ok(Error::NoBounty))
+        );
+        assert_eq!(
+            f.resolver.try_reclaim_bounty(&outsider, &f.market_id),
+            Err(Ok(Error::NoBounty))
+        );
+    }
+
+    // spec: RS-RECLAIM_BOUNTY-PRE-3, RS-RECLAIM_BOUNTY-ERR-3
+    #[test]
+    fn reclaim_bounty_rejects_a_non_funder_while_the_pool_is_refundable() {
+        let f = price_fixture(2_500, 1_999);
+        let bounty = MIN_BOUNTY_CONTRIBUTION;
+        let funder = funded_bounty(&f, bounty);
+        f.env.ledger().set_timestamp(2_000);
+        assert_eq!(f.resolver.resolve_price(&f.market_id), Outcome::Yes);
+        let outsider = Address::generate(&f.env);
+        assert_eq!(
+            f.resolver.try_reclaim_bounty(&outsider, &f.market_id),
+            Err(Ok(Error::NoBounty))
+        );
+        // The failed call did not touch the funder's share.
+        assert_eq!(f.resolver.bounty_share(&f.market_id, &funder), bounty);
+        assert_eq!(f.resolver.reclaim_bounty(&funder, &f.market_id), bounty);
+    }
+
+    // spec: RS-RECLAIM_BOUNTY-PRE-2, RS-RECLAIM_BOUNTY-POST-1
+    #[test]
+    fn legacy_bounty_escrow_converts_and_refunds() {
+        let f = price_fixture(2_500, 1_999);
+        let bounty = MIN_BOUNTY_CONTRIBUTION;
+        let legacy_funder = Address::generate(&f.env);
+        let collateral = f.market_core.get_config().collateral;
+        f.resolver.set_bounty_token(&collateral);
+        // Pre-upgrade layout: one BountyEscrow under DataKey::Bounty with the
+        // tokens already sitting in the resolver.
+        StellarAssetClient::new(&f.env, &collateral).mint(&f.resolver_id, &bounty);
+        f.env.as_contract(&f.resolver_id, || {
+            f.env.storage().persistent().set(
+                &DataKey::Bounty(f.market_id),
+                &BountyEscrow {
+                    amount: bounty,
+                    funder: legacy_funder.clone(),
+                    paid: false,
+                },
+            );
+        });
+        assert_eq!(
+            f.resolver.bounty_pool(&f.market_id).unwrap().status,
+            BountyStatus::Open
+        );
+        assert_eq!(
+            f.resolver.bounty_share(&f.market_id, &legacy_funder),
+            bounty
+        );
+        // A top-up by a new funder converts the legacy escrow into the pool.
+        let newcomer = Address::generate(&f.env);
+        StellarAssetClient::new(&f.env, &collateral).mint(&newcomer, &bounty);
+        f.resolver.fund_bounty(&newcomer, &f.market_id, &bounty);
+        let pool = f.resolver.bounty_pool(&f.market_id).unwrap();
+        assert_eq!(pool.total, 2 * bounty);
+        assert_eq!(pool.funders, 2);
+        f.env.ledger().set_timestamp(2_000);
+        assert_eq!(f.resolver.resolve_price(&f.market_id), Outcome::Yes);
+        assert_eq!(
+            f.resolver.reclaim_bounty(&legacy_funder, &f.market_id),
+            bounty
+        );
+        assert_eq!(f.resolver.reclaim_bounty(&newcomer, &f.market_id), bounty);
     }
 
     #[test]
@@ -9266,13 +9716,15 @@ mod test {
         let member_vec = Vec::from_slice(&f.env, &members);
         f.resolver
             .create_committee(&f.admin, &member_vec, &threshold, &MIN_ROTATION_DELAY);
-        f.resolver
-            .register_committee_spec(&f.market_id, &CommitteeRef {
+        f.resolver.register_committee_spec(
+            &f.market_id,
+            &CommitteeRef {
                 committee_id: 0,
                 min_epoch: 1,
                 max_rotation_delta,
                 dispute_window: 100,
-            });
+            },
+        );
         (f, members)
     }
 
@@ -9290,8 +9742,7 @@ mod test {
         assert_eq!(pin.unwrap().1, 1u32);
 
         let new_members = Vec::from_array(&f.env, [members[1].clone(), members[2].clone()]);
-        f.resolver
-            .propose_rotation(&0, &new_members, &2);
+        f.resolver.propose_rotation(&0, &new_members, &2);
         f.env.ledger().set_timestamp(2_000 + MIN_ROTATION_DELAY + 1);
         f.resolver.execute_rotation(&0);
 
@@ -9307,8 +9758,7 @@ mod test {
 
         let new_member = Address::generate(&f.env);
         let new_members = Vec::from_array(&f.env, [new_member.clone(), members[2].clone()]);
-        f.resolver
-            .propose_rotation(&0, &new_members, &2);
+        f.resolver.propose_rotation(&0, &new_members, &2);
         f.env.ledger().set_timestamp(2_000 + MIN_ROTATION_DELAY + 1);
         f.resolver.execute_rotation(&0);
 
@@ -9396,7 +9846,8 @@ mod test {
     #[test]
     fn legacy_committee_without_epoch_start_pins_epoch_1() {
         let (f, _members) = committee_market(3, 2, 1);
-        f.env.storage()
+        f.env
+            .storage()
             .persistent()
             .remove(&DataKey::EpochStart(0, 1));
         f.env.ledger().set_timestamp(2_000);
@@ -10268,7 +10719,8 @@ mod test {
     // ---- #344 guardian role, snapshot, delayed acts and veto ----------------
 
     fn set_guardian(f: &Fixture, g: &Address) {
-        f.resolver.propose_guardian(&GuardianRef::Address(g.clone()));
+        f.resolver
+            .propose_guardian(&GuardianRef::Address(g.clone()));
         f.resolver.accept_guardian();
     }
 
@@ -10278,14 +10730,18 @@ mod test {
         for m in &members {
             v.push_back(m.clone());
         }
-        let id = f.resolver.create_committee(&f.admin, &v, &threshold, &86_400);
+        let id = f
+            .resolver
+            .create_committee(&f.admin, &v, &threshold, &86_400);
         (id, members)
     }
 
     fn attest_no(f: &Fixture) {
         f.env.ledger().set_timestamp(2_000);
-        f.resolver.attest(&f.market_id, &f.signer_a, &AttestedOutcome::No);
-        f.resolver.attest(&f.market_id, &f.signer_b, &AttestedOutcome::No);
+        f.resolver
+            .attest(&f.market_id, &f.signer_a, &AttestedOutcome::No);
+        f.resolver
+            .attest(&f.market_id, &f.signer_b, &AttestedOutcome::No);
     }
 
     #[test]
@@ -10293,14 +10749,27 @@ mod test {
         let f = signer_fixture();
         let g = Address::generate(&f.env);
         assert_eq!(f.resolver.guardian(), None);
-        assert_eq!(f.resolver.try_accept_guardian(), Err(Ok(Error::NoPendingGuardian)));
-        f.resolver.propose_guardian(&GuardianRef::Address(g.clone()));
-        f.env.ledger().set_timestamp(1_000 + ADMIN_PROPOSAL_TTL_SECS + 1);
-        assert_eq!(f.resolver.try_accept_guardian(), Err(Ok(Error::PendingGuardianExpired)));
-        f.resolver.propose_guardian(&GuardianRef::Address(g.clone()));
+        assert_eq!(
+            f.resolver.try_accept_guardian(),
+            Err(Ok(Error::NoPendingGuardian))
+        );
+        f.resolver
+            .propose_guardian(&GuardianRef::Address(g.clone()));
+        f.env
+            .ledger()
+            .set_timestamp(1_000 + ADMIN_PROPOSAL_TTL_SECS + 1);
+        assert_eq!(
+            f.resolver.try_accept_guardian(),
+            Err(Ok(Error::PendingGuardianExpired))
+        );
+        f.resolver
+            .propose_guardian(&GuardianRef::Address(g.clone()));
         f.resolver.cancel_guardian_transfer();
         assert_eq!(f.resolver.pending_guardian(), None);
-        assert_eq!(f.resolver.try_accept_guardian(), Err(Ok(Error::NoPendingGuardian)));
+        assert_eq!(
+            f.resolver.try_accept_guardian(),
+            Err(Ok(Error::NoPendingGuardian))
+        );
         set_guardian(&f, &g);
         assert_eq!(f.resolver.guardian(), Some(GuardianRef::Address(g)));
     }
@@ -10321,11 +10790,17 @@ mod test {
         };
         assert!(f
             .resolver
-            .mock_auths(&[MockAuth { address: &f.admin, invoke: &invoke }])
+            .mock_auths(&[MockAuth {
+                address: &f.admin,
+                invoke: &invoke
+            }])
             .try_guardian_void_market(&f.market_id, &reason)
             .is_err());
         f.resolver
-            .mock_auths(&[MockAuth { address: &g, invoke: &invoke }])
+            .mock_auths(&[MockAuth {
+                address: &g,
+                invoke: &invoke,
+            }])
             .guardian_void_market(&f.market_id, &reason);
         assert!(f.resolver.state(&f.market_id).is_terminal());
     }
@@ -10340,8 +10815,14 @@ mod test {
         };
         f.resolver.register_signer_spec(&f.market_id, &spec);
         set_guardian(&f, &g2);
-        assert_eq!(f.resolver.market_guardian(&f.market_id), Some(GuardianRef::Address(g1.clone())));
-        assert_eq!(f.resolver.guardian(), Some(GuardianRef::Address(g2.clone())));
+        assert_eq!(
+            f.resolver.market_guardian(&f.market_id),
+            Some(GuardianRef::Address(g1.clone()))
+        );
+        assert_eq!(
+            f.resolver.guardian(),
+            Some(GuardianRef::Address(g2.clone()))
+        );
         // The later guardian cannot act on the earlier market.
         f.env.ledger().set_timestamp(2_000 + SIGNER_GRACE_SECS);
         f.env.set_auths(&[]);
@@ -10371,7 +10852,8 @@ mod test {
             delay_secs: 3_600,
         }));
         attest_no(&f);
-        f.resolver.cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld);
+        f.resolver
+            .cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld);
         assert_eq!(f.resolver.pending_guardian_act(&f.market_id), None);
         assert_eq!(f.resolver.cancel_count(&f.market_id), 1);
     }
@@ -10394,32 +10876,50 @@ mod test {
             delay_secs: 3_600,
         }));
         attest_no(&f);
-        f.resolver.cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld);
+        f.resolver
+            .cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld);
         let act = f.resolver.pending_guardian_act(&f.market_id).unwrap();
         assert_eq!(act.kind, GuardianActKind::CancelProposal);
         assert_eq!(act.eta, 2_000 + 3_600);
         assert_eq!(f.resolver.cancel_count(&f.market_id), 0, "nothing done yet");
         assert_eq!(
-            f.resolver.try_cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld),
+            f.resolver
+                .try_cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld),
             Err(Ok(Error::GuardianActPending))
         );
-        assert_eq!(f.resolver.try_execute_guardian_act(&f.market_id), Err(Ok(Error::GuardianActNotReady)));
+        assert_eq!(
+            f.resolver.try_execute_guardian_act(&f.market_id),
+            Err(Ok(Error::GuardianActNotReady))
+        );
 
         // Veto: one member is not enough, twice is refused, two cancel it.
         let outsider = Address::generate(&f.env);
-        assert_eq!(f.resolver.try_veto_guardian_act(&f.market_id, &outsider), Err(Ok(Error::NotVetoMember)));
+        assert_eq!(
+            f.resolver.try_veto_guardian_act(&f.market_id, &outsider),
+            Err(Ok(Error::NotVetoMember))
+        );
         f.resolver.veto_guardian_act(&f.market_id, &m[0]);
-        assert_eq!(f.resolver.try_veto_guardian_act(&f.market_id, &m[0]), Err(Ok(Error::AlreadyVetoed)));
+        assert_eq!(
+            f.resolver.try_veto_guardian_act(&f.market_id, &m[0]),
+            Err(Ok(Error::AlreadyVetoed))
+        );
         f.resolver.veto_guardian_act(&f.market_id, &m[1]);
         assert_eq!(f.resolver.pending_guardian_act(&f.market_id), None);
 
         // Scheduled again; the pending act freezes finalization past the window.
-        f.resolver.cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld);
+        f.resolver
+            .cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld);
         f.env.ledger().set_timestamp(2_000 + 3_600);
-        assert_eq!(f.resolver.try_finalize_signers(&f.market_id), Err(Ok(Error::DisputeWindowOpen)));
+        assert_eq!(
+            f.resolver.try_finalize_signers(&f.market_id),
+            Err(Ok(Error::DisputeWindowOpen))
+        );
         assert!(f.resolver.execute_guardian_act(&f.market_id));
         assert_eq!(f.resolver.cancel_count(&f.market_id), 1);
-        assert_eq!(f.resolver.try_finalize_signers(&f.market_id), Err(Ok(Error::NoProposal)));
+        assert_eq!(
+            f.resolver.try_finalize_signers(&f.market_id),
+            Err(Ok(Error::NoProposal))
+        );
     }
 
     #[test]
@@ -10433,11 +10933,14 @@ mod test {
         }));
         let t = 2_000 + SIGNER_GRACE_SECS;
         f.env.ledger().set_timestamp(t);
-        f.resolver.guardian_void_market(&f.market_id, &GuardianReason::SignersStalled);
+        f.resolver
+            .guardian_void_market(&f.market_id, &GuardianReason::SignersStalled);
         assert!(f.resolver.pending_guardian_act(&f.market_id).is_some());
         // Signers wake up: the stalled reason no longer holds at eta.
-        f.resolver.attest(&f.market_id, &f.signer_a, &AttestedOutcome::Yes);
-        f.resolver.attest(&f.market_id, &f.signer_b, &AttestedOutcome::Yes);
+        f.resolver
+            .attest(&f.market_id, &f.signer_a, &AttestedOutcome::Yes);
+        f.resolver
+            .attest(&f.market_id, &f.signer_b, &AttestedOutcome::Yes);
         f.env.ledger().set_timestamp(t + 3_600);
         assert!(!f.resolver.execute_guardian_act(&f.market_id));
         assert!(!f.resolver.state(&f.market_id).is_terminal());
@@ -10449,12 +10952,21 @@ mod test {
         let f = signer_fixture();
         let (id, m) = committee(&f, 3, 2);
         f.resolver.propose_guardian(&GuardianRef::Committee(id));
-        assert_eq!(f.resolver.try_accept_guardian(), Err(Ok(Error::Unauthorized)));
+        assert_eq!(
+            f.resolver.try_accept_guardian(),
+            Err(Ok(Error::Unauthorized))
+        );
         let one = Vec::from_array(&f.env, [m[0].clone()]);
         let dup = Vec::from_array(&f.env, [m[0].clone(), m[0].clone()]);
         let two = Vec::from_array(&f.env, [m[0].clone(), m[1].clone()]);
-        assert_eq!(f.resolver.try_accept_guardian_v2(&one), Err(Ok(Error::ThresholdNotReached)));
-        assert_eq!(f.resolver.try_accept_guardian_v2(&dup), Err(Ok(Error::DuplicateMember)));
+        assert_eq!(
+            f.resolver.try_accept_guardian_v2(&one),
+            Err(Ok(Error::ThresholdNotReached))
+        );
+        assert_eq!(
+            f.resolver.try_accept_guardian_v2(&dup),
+            Err(Ok(Error::DuplicateMember))
+        );
         f.resolver.accept_guardian_v2(&two);
         f.env.ledger().set_timestamp(2_000 + SIGNER_GRACE_SECS);
         let reason = GuardianReason::SignersStalled;
@@ -10462,7 +10974,8 @@ mod test {
             f.resolver.try_guardian_void_market(&f.market_id, &reason),
             Err(Ok(Error::Unauthorized))
         );
-        f.resolver.guardian_void_market_v2(&f.market_id, &reason, &two);
+        f.resolver
+            .guardian_void_market_v2(&f.market_id, &reason, &two);
         assert!(f.resolver.state(&f.market_id).is_terminal());
     }
 }
@@ -10813,5 +11326,4 @@ mod golden {
         let b = DeclaredReversed { beta: 2, alpha: 1 }.to_xdr(&env);
         assert_eq!(a, b);
     }
-
 }

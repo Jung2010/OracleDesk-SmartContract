@@ -76,6 +76,38 @@
         "outputs": []
       }
     },
+    "accept_admin": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Completes a handover. Only the proposed address signs; the outgoing admin is not asked. Fails with `PendingAdminExpired` once `expires_at <= now` (ADR 0007).",
+        "inputs": [],
+        "name": "accept_admin",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "accept_market_core_role": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Accepts the active market-core's pending `propose_treasury`, completing the authenticated wiring handshake. Admin-only, so nobody else can complete a handshake the operator has not finished configuring. The core switch order is: `propose_config(new core)`, wait `config_delay`, `execute_config` (marks the old core legacy), `new_core.propose_treasury(treasury)`, then this call. A legacy or retired core is refused: its namespaced exposure keys would otherwise alias the accounting of the core that replaced it.",
+        "inputs": [],
+        "name": "accept_market_core_role",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
     "accept_predecessor": {
       "kind": "function_v0",
       "spec": {
@@ -109,6 +141,22 @@
             "result": {
               "error_type": "error",
               "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "admin": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "admin",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "address"
             }
           }
         ]
@@ -871,6 +919,22 @@
         ]
       }
     },
+    "cancel_admin_transfer": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Clears a pending handover, expired or not.",
+        "inputs": [],
+        "name": "cancel_admin_transfer",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
     "cancel_agent": {
       "kind": "function_v0",
       "spec": {
@@ -1072,7 +1136,7 @@
     "claim_pool_remainders": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Claims the LP pool remainders of up to `MAX_BATCH` treasury-created markets in one call, delegating to market-core's `claim_pool_remainders` (skips, never aborts on, markets the treasury did not create, markets not settled, or markets already claimed — see `redeem_many` for the batching rationale). (`ROLE_SETTLE`.)",
+        "doc": "Claims the LP pool remainders of up to `max_batch()` treasury-created markets in one call, delegating to market-core's `claim_pool_remainders` (skips, never aborts on, markets the treasury did not create, markets not settled, or markets already claimed — see `redeem_many` for the batching rationale). (`ROLE_SETTLE`.)",
         "inputs": [
           {
             "doc": "",
@@ -1467,7 +1531,7 @@
     "execute_config": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Applies the pending config once its delay has passed. Permissionless, so execution never depends on the admin being available. A `market_core` change records the old core as legacy: its positions stay where they are (recover them with `legacy_redeem` / `legacy_claim_pool_remainder`), and exposure for the new core is kept under keys namespaced by core so market ids cannot collide. The new core must be pointed at this treasury with its own `set_treasury`.",
+        "doc": "Applies the pending config once its delay has passed. Permissionless, so execution never depends on the admin being available. A `market_core` change records the old core as legacy: its positions stay where they are (recover them with `legacy_redeem` / `legacy_claim_pool_remainder`), and exposure for the new core is kept under keys namespaced by core so market ids cannot collide. The new core is then wired with `new_core.propose_treasury(treasury)` followed by this treasury's `accept_market_core_role`.",
         "inputs": [],
         "name": "execute_config",
         "outputs": [
@@ -1831,6 +1895,22 @@
         ]
       }
     },
+    "market_core": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The active market-core. A pure read: market-core calls it from `accept_treasury` to check that this treasury points back at it.",
+        "inputs": [],
+        "name": "market_core",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "address"
+            }
+          }
+        ]
+      }
+    },
     "market_pnl": {
       "kind": "function_v0",
       "spec": {
@@ -1901,6 +1981,17 @@
               }
             }
           }
+        ]
+      }
+    },
+    "max_batch": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Redeems the treasury's positions in up to `MAX_BATCH` markets in one call (market-core issue #15), delegating to market-core's `redeem_many`. `market_ids` must be strictly ascending; markets that cannot be paid out right now are reported as skipped rather than aborting the batch. The single aggregated token transfer at the end amortizes fixed per-call costs, keeping the treasury inside the per-transaction resource limits even when it holds positions in many markets. (`ROLE_SETTLE`.) Maximum number of markets accepted per treasury batch settlement call (#356).",
+        "inputs": [],
+        "name": "max_batch",
+        "outputs": [
+          "u32"
         ]
       }
     },
@@ -2118,6 +2209,25 @@
         ]
       }
     },
+    "pending_admin": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The pending handover, if any. An expired proposal stays readable until it is accepted (which fails) or cancelled.",
+        "inputs": [],
+        "name": "pending_admin",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "PendingAdmin"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
     "pending_agent": {
       "kind": "function_v0",
       "spec": {
@@ -2260,6 +2370,28 @@
           {
             "option": {
               "value_type": "address"
+            }
+          }
+        ]
+      }
+    },
+    "propose_admin": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Starts a two-step handover of the admin role. Overwrites any pending proposal. The new admin must call `accept_admin` itself, so a typo cannot hand control to an address nobody holds.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "new_admin",
+            "type_": "address"
+          }
+        ],
+        "name": "propose_admin",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
             }
           }
         ]
@@ -2605,7 +2737,7 @@
     "redeem_many": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Redeems the treasury's positions in up to `MAX_BATCH` markets in one call (market-core issue #15), delegating to market-core's `redeem_many`. `market_ids` must be strictly ascending; markets that cannot be paid out right now are reported as skipped rather than aborting the batch. The single aggregated token transfer at the end amortizes fixed per-call costs, keeping the treasury inside the per-transaction resource limits even when it holds positions in many markets. (`ROLE_SETTLE`.)",
+        "doc": "",
         "inputs": [
           {
             "doc": "",
@@ -4297,6 +4429,26 @@
         "name": "Outcome"
       }
     },
+    "PendingAdmin": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "Note that market-core errors reach callers of treasury entrypoints with market-core's own codes, which overlap these numerically (e.g. its `NotFinal = 11`). The one market-core error a trade's own bounds can cause, `SlippageExceeded`, is remapped to [`Error::SlippageExceeded`]. A proposed admin handover (#62). Absent when no transfer is pending.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "address",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "expires_at",
+            "type_": "u64"
+          }
+        ],
+        "lib": "",
+        "name": "PendingAdmin"
+      }
+    },
     "PendingAgent": {
       "kind": "udt_struct_v0",
       "spec": {
@@ -5661,6 +5813,65 @@
     }
   },
   "events": {
+    "AdminTransferCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AdminTransferCancelled",
+        "params": [],
+        "prefix_topics": [
+          "admin_transfer_cancelled"
+        ]
+      }
+    },
+    "AdminTransferProposed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AdminTransferProposed",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new_admin",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "admin_transfer_proposed"
+        ]
+      }
+    },
+    "AdminTransferred": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "",
+        "lib": "",
+        "name": "AdminTransferred",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "old",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "admin_transferred"
+        ]
+      }
+    },
     "AgentHalted": {
       "kind": "event_v0",
       "spec": {
@@ -6753,6 +6964,26 @@
         ],
         "prefix_topics": [
           "trade_authorized"
+        ]
+      }
+    },
+    "WiringAccepted": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "`accept_market_core_role` completed the authenticated wiring handshake with the active market-core (#357).",
+        "lib": "",
+        "name": "WiringAccepted",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "core",
+            "type_": "address"
+          }
+        ],
+        "prefix_topics": [
+          "wiring_accepted"
         ]
       }
     },
